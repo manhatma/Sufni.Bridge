@@ -10,7 +10,17 @@
     <AutomaticProvisioning>true</AutomaticProvisioning>
     <!--RuntimeIdentifier>iossimulator-x64</RuntimeIdentifier-->
     <!--RuntimeIdentifier>ios-arm64</RuntimeIdentifier-->
+  </PropertyGroup>
+
+  <!-- Debug: keep full interpreter for fast incremental builds and deploys.
+       Release: AOT+LLVM-compile all assemblies and retain the interpreter only as a
+       fallback for runtime dynamic codegen (e.g. MessagePack, Adletec.Sonic). -->
+  <PropertyGroup Condition="'$(Configuration)' == 'Debug'">
     <UseInterpreter>true</UseInterpreter>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <MtouchInterpreter>-all</MtouchInterpreter>
+    <MtouchEnableSGenConc>true</MtouchEnableSGenConc>
   </PropertyGroup>
 
   <Import Project="Secrets.props" Condition="Exists('Secrets.props')" />
