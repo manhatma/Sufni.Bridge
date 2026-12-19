@@ -30,8 +30,28 @@ public partial class CropPageViewModel() : PageViewModelBase("Crop")
         set
         {
             _fullData = value;
-            if (TotalSamples > 0)
-                SchedulePreviewUpdate();
+            if (IsOverlayVisible && TotalSamples > 0)
+                SchedulePreviewUpdate(immediate: true);
+        }
+    }
+
+    private bool _isOverlayVisible;
+    internal bool IsOverlayVisible
+    {
+        get => _isOverlayVisible;
+        set
+        {
+            if (_isOverlayVisible == value) return;
+            _isOverlayVisible = value;
+            if (value)
+            {
+                if (_fullData is not null && TotalSamples > 0)
+                    SchedulePreviewUpdate(immediate: true);
+            }
+            else
+            {
+                _previewCts?.Cancel();
+            }
         }
     }
     internal Rect ViewBounds { get; set; }
@@ -83,8 +103,10 @@ public partial class CropPageViewModel() : PageViewModelBase("Crop")
     [RelayCommand] private void NudgeEndBack()      => CropEndSample   = Math.Max(CropStartSample, CropEndSample - NudgeStep);
     [RelayCommand] private void NudgeEndForward()    => CropEndSample   = Math.Min(TotalSamples, CropEndSample + NudgeStep);
 
-    private void SchedulePreviewUpdate()
+    private void SchedulePreviewUpdate(bool immediate = false)
     {
+        if (!IsOverlayVisible || FullData is null) return;
+
         _previewCts?.Cancel();
         _previewCts = new CancellationTokenSource();
         var token = _previewCts.Token;
@@ -93,7 +115,8 @@ public partial class CropPageViewModel() : PageViewModelBase("Crop")
         {
             try
             {
-                await Task.Delay(400, token);
+                if (!immediate)
+                    await Task.Delay(250, token);
                 if (token.IsCancellationRequested) return;
                 await GeneratePreviewAsync(token);
             }
@@ -101,14 +124,43 @@ public partial class CropPageViewModel() : PageViewModelBase("Crop")
         }, token);
     }
 
+    private static double[] SliceTravel(double[] travel, int start, int end)
+    {
+        var s = Math.Max(0, Math.Min(start, travel.Length - 1));
+        var e = Math.Max(s + 1, Math.Min(end, travel.Length));
+        return travel[s..e];
+    }
+
     private async Task GeneratePreviewAsync(CancellationToken token)
     {
-        if (FullData is null) return;
+        var fullData = FullData;
+        if (fullData is null) return;
         var start = Math.Max(0, Math.Min(CropStartSample, TotalSamples));
         var end   = Math.Max(start + 1, Math.Min(CropEndSample, TotalSamples));
         if (end - start < 2) return;
 
-        var cropped = FullData.CreateCroppedCopy(start, end);
+        // Lightweight travel-only slice: TravelTimeHistoryPlot only plots Front/Rear.Travel,
+        // so running the full Whittaker-Henderson smoother + stroke detector via CreateCroppedCopy
+        // on every slider drag was unnecessary work.
+        var previewData = new TelemetryData
+        {
+            SampleRate = fullData.SampleRate,
+            Linkage = fullData.Linkage,
+            Front = new Suspension
+            {
+                Present = fullData.Front.Present && fullData.Front.Travel is { Length: > 0 },
+                Travel = fullData.Front.Present && fullData.Front.Travel is { Length: > 0 }
+                    ? SliceTravel(fullData.Front.Travel, start, end)
+                    : []
+            },
+            Rear = new Suspension
+            {
+                Present = fullData.Rear.Present && fullData.Rear.Travel is { Length: > 0 },
+                Travel = fullData.Rear.Present && fullData.Rear.Travel is { Length: > 0 }
+                    ? SliceTravel(fullData.Rear.Travel, start, end)
+                    : []
+            }
+        };
 
         var bounds = ViewBounds;
         var w = bounds.Width > 0 ? bounds.Width : 393;
@@ -122,18 +174,18 @@ public partial class CropPageViewModel() : PageViewModelBase("Crop")
         plot.FigureBackground.Color = ScottPlot.Color.FromHex("#15191C");
         plot.DataBackground.Color  = ScottPlot.Color.FromHex("#15191C");
         var chartPlot = new TravelTimeHistoryPlot(plot);
-        chartPlot.LoadTelemetryData(cropped);
+        chartPlot.LoadTelemetryData(previewData);
         plot.Axes.Title.Label.Text = "Travel over time (cropped)";
 
         // Rescale Y-axis to the actual max travel within the cropped range,
         // rather than the linkage-defined max used by the full chart.
         double actualMax = 0;
-        if (cropped.Front.Present && cropped.Front.Travel.Length > 0)
-            for (int i = 0; i < cropped.Front.Travel.Length; i++)
-                if (cropped.Front.Travel[i] > actualMax) actualMax = cropped.Front.Travel[i];
-        if (cropped.Rear.Present && cropped.Rear.Travel.Length > 0)
-            for (int i = 0; i < cropped.Rear.Travel.Length; i++)
-                if (cropped.Rear.Travel[i] > actualMax) actualMax = cropped.Rear.Travel[i];
+        if (previewData.Front.Present && previewData.Front.Travel.Length > 0)
+            for (int i = 0; i < previewData.Front.Travel.Length; i++)
+                if (previewData.Front.Travel[i] > actualMax) actualMax = previewData.Front.Travel[i];
+        if (previewData.Rear.Present && previewData.Rear.Travel.Length > 0)
+            for (int i = 0; i < previewData.Rear.Travel.Length; i++)
+                if (previewData.Rear.Travel[i] > actualMax) actualMax = previewData.Rear.Travel[i];
         if (actualMax > 0)
             plot.Axes.SetLimitsY(bottom: actualMax * 1.05, top: -actualMax * 0.05);
         var svgXml = plot.GetSvgXml((int)w, (int)h);

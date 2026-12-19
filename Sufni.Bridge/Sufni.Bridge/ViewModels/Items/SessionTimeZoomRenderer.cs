@@ -58,41 +58,31 @@ internal sealed class SessionTimeZoomRenderer
         _setTimeZoomSnapshotTaken = setTimeZoomSnapshotTaken;
     }
 
+    private TelemetryData? _initializedForData;
+
     internal void Subscribe() => _timeZoom.WindowChanged += OnZoomWindowChanged;
 
-    // Analysis data actually plotted in the time-series charts: the cropped copy when the session is
-    // cropped, else the full data. Derived once from CropPage.FullData and memoized (CreateCroppedCopy
-    // re-smooths, so it is not free); _analysisData is nulled whenever the crop changes.
-    private TelemetryData? EnsureAnalysisData()
+    // Runs once per distinct analysis-data instance so later Loaded re-entries skip while a new
+    // crop (or first deferred telemetry load) triggers initialization. Call on the UI thread with
+    // data that was already cropped off-thread (never runs CreateCroppedCopy on the UI thread).
+    internal void InitializeTimeZoomIfNeeded(TelemetryData? data)
     {
-        var analysisData = _getAnalysisData();
-        if (analysisData is not null) return analysisData;
-        var full = _viewModel.CropPage.FullData;
-        if (full is null) return null;
-        var session = _viewModel.SessionModel;
-        analysisData = session.CropStartSample.HasValue && session.CropEndSample.HasValue
-            ? full.CreateCroppedCopy(session.CropStartSample.Value, session.CropEndSample.Value)
-            : full;
-        _setAnalysisData(analysisData);
-        return analysisData;
-    }
-
-    // Runs once per data-load: EnsureAnalysisData sets _analysisData on first success, so later Loaded
-    // re-entries skip. Crop apply/reset null _analysisData to force a rebuild.
-    internal void InitializeTimeZoomIfNeeded()
-    {
-        if (_getAnalysisData() is not null) return;
-        InitializeTimeZoom();
+        if (data is null || ReferenceEquals(_initializedForData, data)) return;
+        InitializeTimeZoom(data);
     }
 
     // (Re)initialises the shared zoom state for the current analysis data: session duration, context
     // mini-map, and window reset to full/off. Call on the UI thread.
-    internal void InitializeTimeZoom()
+    internal void InitializeTimeZoom(TelemetryData? data)
     {
         _setTimeZoomSnapshotTaken(false);
         _setFullTimePlots((null, null, null, null, null, null));
 
-        var data = EnsureAnalysisData();
+        if (data is not null)
+            _setAnalysisData(data);
+        else
+            data = _getAnalysisData();
+
         var len = data is null ? 0
             : data.Front.Present ? data.Front.Travel.Length
             : data.Rear.Present ? data.Rear.Travel.Length : 0;
@@ -100,10 +90,12 @@ internal sealed class SessionTimeZoomRenderer
 
         if (data is null || len == 0 || rate <= 0)
         {
+            _initializedForData = null;
             _timeZoom.IsEnabled = false;
             return;
         }
 
+        _initializedForData = data;
         var duration = len / (double)rate;
         _timeZoom.WindowSeconds = 0;
         _timeZoom.StartSeconds = 0;
@@ -245,16 +237,30 @@ internal sealed class SessionTimeZoomRenderer
 
         // Each domain (travel / velocity / acceleration) is shown as ONE combined front+rear plot
         // while zoomed; the separate per-side plots are hidden by nulling them (IsNotNull bindings).
+        // Render the currently active tab's domain first so the visible plot responds immediately,
+        // then update the other two domains right after in the background.
         if (data.Front.Present || data.Rear.Present)
         {
-            Render(() => { var p = new TravelTimeCombinedPlot(new Plot(), winStart, winEnd); p.LoadTelemetryData(data); return p.Plot.GetSvgXml(width, height); },
-                   img => { _viewModel.SpringPage.CombinedTravelTimeZoomed = img; _viewModel.SpringPage.FrontTravelTimeCropped = null; _viewModel.SpringPage.RearTravelTimeCropped = null; });
+            Action renderTravel = () => Render(
+                () => { var p = new TravelTimeCombinedPlot(new Plot(), winStart, winEnd); p.LoadTelemetryData(data); return p.Plot.GetSvgXml(width, height); },
+                img => { _viewModel.SpringPage.CombinedTravelTimeZoomed = img; _viewModel.SpringPage.FrontTravelTimeCropped = null; _viewModel.SpringPage.RearTravelTimeCropped = null; });
 
-            Render(() => { var p = new VelocityTimeCombinedPlot(new Plot(), winStart, winEnd); p.LoadTelemetryData(data); return p.Plot.GetSvgXml(width, height); },
-                   img => { _viewModel.DamperPage.CombinedVelocityTimeZoomed = img; _viewModel.DamperPage.FrontVelocityTimeCropped = null; _viewModel.DamperPage.RearVelocityTimeCropped = null; });
+            Action renderVelocity = () => Render(
+                () => { var p = new VelocityTimeCombinedPlot(new Plot(), winStart, winEnd); p.LoadTelemetryData(data); return p.Plot.GetSvgXml(width, height); },
+                img => { _viewModel.DamperPage.CombinedVelocityTimeZoomed = img; _viewModel.DamperPage.FrontVelocityTimeCropped = null; _viewModel.DamperPage.RearVelocityTimeCropped = null; });
 
-            Render(() => { var p = new AccelerationTimeCombinedPlot(new Plot(), winStart, winEnd); p.LoadTelemetryData(data); return p.Plot.GetSvgXml(width, height); },
-                   img => { _viewModel.MiscPage.CombinedAccelerationTimeZoomed = img; _viewModel.MiscPage.FrontAccelerationTimeCropped = null; _viewModel.MiscPage.RearAccelerationTimeCropped = null; });
+            Action renderAccel = () => Render(
+                () => { var p = new AccelerationTimeCombinedPlot(new Plot(), winStart, winEnd); p.LoadTelemetryData(data); return p.Plot.GetSvgXml(width, height); },
+                img => { _viewModel.MiscPage.CombinedAccelerationTimeZoomed = img; _viewModel.MiscPage.FrontAccelerationTimeCropped = null; _viewModel.MiscPage.RearAccelerationTimeCropped = null; });
+
+            Action[] ordered = _viewModel.DamperPage.Selected
+                ? [renderVelocity, renderTravel, renderAccel]
+                : _viewModel.MiscPage.Selected
+                    ? [renderAccel, renderTravel, renderVelocity]
+                    : [renderTravel, renderVelocity, renderAccel];
+
+            foreach (var render in ordered)
+                render();
         }
     }
 }

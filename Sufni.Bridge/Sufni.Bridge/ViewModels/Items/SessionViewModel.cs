@@ -83,7 +83,11 @@ public partial class SessionViewModel : ItemViewModelBase, IDisposable
     private bool _pagesPopulated;
     private bool _pendingLoaded;
     private Task _backgroundSvgParse = Task.CompletedTask;
+    private CancellationTokenSource? _bgSvgCts;
     private Task? _fullDataLoad;
+    private readonly object _telemetryLoadLock = new();
+    private Task<TelemetryData?>? _fullTelemetryTask;
+    private Task<TelemetryData?>? _analysisTelemetryTask;
 
     internal NotesPageViewModel NotesPage { get; } = new();
     public ObservableCollection<PageViewModelBase> Pages { get; }
@@ -131,7 +135,14 @@ public partial class SessionViewModel : ItemViewModelBase, IDisposable
 
     partial void OnIsCropVisibleChanged(bool value)
     {
-        if (!value)
+        CropPage.IsOverlayVisible = value;
+        if (value)
+        {
+            var databaseService = App.Current?.Services?.GetService<IDatabaseService>();
+            if (databaseService is not null && CropPage.FullData is null)
+                EnsureFullDataLoaded(databaseService, waitForBackgroundSvg: false);
+        }
+        else
         {
             CropPage.CropStartSample = CropPage.OriginalStartSample;
             CropPage.CropEndSample   = CropPage.OriginalEndSample;
@@ -211,65 +222,169 @@ public partial class SessionViewModel : ItemViewModelBase, IDisposable
         return true;
     }
 
-    // Returns (cacheFound, hasVdc, hasPvc) so the caller can detect incomplete old caches
-    // without checking in-memory properties that lazy loading hasn't set yet. `meta` is the
+    // Returns (cacheFound, complete) without decompressing any SVG columns. `meta` is the
     // scalar projection of the cache row, already fetched by the caller — the wide row (~30
     // SVG columns, often tens of MB) is only materialized after meta passed the staleness
     // checks, so a stale cache (e.g. after a PlotVersion bump) never pays the full fetch.
-    private Task<(bool found, bool hasVdc, bool hasPvc)> LoadCache(SessionCacheMeta? meta) =>
-        SessionCacheLoader.LoadAsync(
+    private Task<(bool found, bool complete)> LoadCache(SessionCacheMeta? meta)
+    {
+        _bgSvgCts?.Cancel();
+        _bgSvgCts = new CancellationTokenSource();
+        return SessionCacheLoader.LoadAsync(
             this,
             meta,
             IsCacheMetaCurrentAsync,
             GetSessionDisciplineAsync,
             GetBalanceOverridesAsync,
-            task => _backgroundSvgParse = task);
+            task => _backgroundSvgParse = task,
+            _bgSvgCts.Token);
+    }
+
+    // Shared single-flight loader for the full (uncropped) PSST blob so SessionViewModel,
+    // SessionTimeZoomRenderer, and SessionMapRenderer never deserialize the same blob twice.
+    internal Task<TelemetryData?> GetOrLoadFullDataAsync(IDatabaseService databaseService)
+    {
+        if (CropPage.FullData is { } existing)
+            return Task.FromResult<TelemetryData?>(existing);
+
+        lock (_telemetryLoadLock)
+        {
+            if (_fullTelemetryTask is { IsFaulted: false, IsCanceled: false } active &&
+                (!active.IsCompletedSuccessfully || active.Result is not null))
+                return active;
+
+            var task = Task.Run(async () =>
+            {
+                var sw = Stopwatch.StartNew();
+                var data = await databaseService.GetSessionPsstAsync(Id);
+                PerfLog.Log("load/fullData", sw.Elapsed.TotalMilliseconds);
+                return data;
+            });
+            _fullTelemetryTask = task;
+            return task;
+        }
+    }
+
+    // Shared single-flight loader for the analysis (cropped if session has crop bounds, else full)
+    // TelemetryData. Always runs CreateCroppedCopy on a background thread, never the UI thread.
+    internal Task<TelemetryData?> GetOrLoadAnalysisDataAsync(IDatabaseService databaseService)
+    {
+        if (_analysisData is { } existing)
+            return Task.FromResult<TelemetryData?>(existing);
+
+        lock (_telemetryLoadLock)
+        {
+            if (_analysisTelemetryTask is { IsFaulted: false, IsCanceled: false } active &&
+                (!active.IsCompletedSuccessfully || active.Result is not null))
+                return active;
+
+            var cropStart = session.CropStartSample;
+            var cropEnd = session.CropEndSample;
+            var task = Task.Run(async () =>
+            {
+                var full = await GetOrLoadFullDataAsync(databaseService);
+                if (full is null) return null;
+                var hasCrop = cropStart.HasValue && cropEnd.HasValue
+                    && full.SampleRate > 0
+                    && Math.Max(full.Front?.Travel?.Length ?? 0, full.Rear?.Travel?.Length ?? 0) > 0;
+                var result = hasCrop
+                    ? full.CreateCroppedCopy(cropStart!.Value, cropEnd!.Value)
+                    : full;
+                _analysisData = result;
+                return result;
+            });
+            _analysisTelemetryTask = task;
+            return task;
+        }
+    }
+
+    internal void SetCachedTelemetry(TelemetryData fullData, TelemetryData analysisData)
+    {
+        lock (_telemetryLoadLock)
+        {
+            _analysisData = analysisData;
+            _fullTelemetryTask = Task.FromResult<TelemetryData?>(fullData);
+            _analysisTelemetryTask = Task.FromResult<TelemetryData?>(analysisData);
+        }
+    }
+
+    internal void InvalidateTelemetryCache(bool fullAlso)
+    {
+        lock (_telemetryLoadLock)
+        {
+            _analysisData = null;
+            _analysisTelemetryTask = null;
+            if (fullAlso)
+                _fullTelemetryTask = null;
+        }
+    }
 
     // Kicks off the deferred load of the full telemetry blob (crop slider fallback, zoom
     // mini-map, windowed re-renders). With a valid cache the open path doesn't need the blob —
     // slider bounds come from the cache meta — so it's deserialized in the background AFTER
     // the SVG parse burst instead of competing with it for cores. No-op while a load is in
     // flight or once the data is there; a failed attempt is retried on the next Loaded.
-    private void EnsureFullDataLoaded(IDatabaseService databaseService)
+    private void EnsureFullDataLoaded(IDatabaseService databaseService, bool waitForBackgroundSvg = true)
     {
-        if (CropPage.FullData is not null) return;
-        if (_fullDataLoad is { IsCompleted: false }) return;
-        _fullDataLoad = LoadFullDataAsync(databaseService);
+        if (CropPage.FullData is not null && _analysisData is not null) return;
+        if (_fullDataLoad is { IsCompleted: false })
+        {
+            if (!waitForBackgroundSvg)
+                _ = LoadFullDataImmediateForCropAsync(databaseService);
+            return;
+        }
+        _fullDataLoad = LoadFullDataAsync(databaseService, waitForBackgroundSvg);
     }
 
-    // Must be started from the UI thread (continuations mutate CropPage / zoom state).
-    private async Task LoadFullDataAsync(IDatabaseService databaseService)
+    private async Task LoadFullDataImmediateForCropAsync(IDatabaseService databaseService)
     {
         try
         {
-            await _backgroundSvgParse;
-
-            var sw = Stopwatch.StartNew();
-            // Task.Run: the MessagePack deserialize of a multi-MB blob runs as a continuation
-            // inside GetSessionPsstAsync and must not land on the UI thread.
-            var fullData = await Task.Run(() => databaseService.GetSessionPsstAsync(Id));
-            PerfLog.Log("load/fullData", sw.Elapsed.TotalMilliseconds);
+            var fullData = await GetOrLoadFullDataAsync(databaseService);
             if (fullData is null) return;
+            await Dispatcher.UIThread.InvokeAsync(() => SeedCropFromFullData(fullData));
+        }
+        catch { }
+    }
 
-            var totalSamples = fullData.Front.Present
-                ? fullData.Front.Travel.Length
-                : fullData.Rear.Present ? fullData.Rear.Travel.Length : 0;
-            if (CropPage.TotalSamples == 0)
-            {
-                // Cache row predates the sample_rate/sample_count columns — seed the crop
-                // slider state from the blob, exactly like the old eager path did.
-                CropPage.SampleRate    = fullData.SampleRate;
-                CropPage.TotalSamples  = totalSamples;
-                CropPage.OriginalStartSample = session.CropStartSample ?? 0;
-                CropPage.OriginalEndSample   = session.CropEndSample   ?? totalSamples;
-                CropPage.CropStartSample = CropPage.OriginalStartSample;
-                CropPage.CropEndSample   = CropPage.OriginalEndSample;
-            }
-            CropPage.ViewBounds = LastKnownBounds;
-            CropPage.FullData   = fullData;
+    private void SeedCropFromFullData(TelemetryData fullData)
+    {
+        var totalSamples = fullData.Front.Present
+            ? fullData.Front.Travel.Length
+            : fullData.Rear.Present ? fullData.Rear.Travel.Length : 0;
+        if (CropPage.TotalSamples == 0)
+        {
+            // Cache row predates the sample_rate/sample_count columns — seed the crop
+            // slider state from the blob, exactly like the old eager path did.
+            CropPage.SampleRate    = fullData.SampleRate;
+            CropPage.TotalSamples  = totalSamples;
+            CropPage.OriginalStartSample = session.CropStartSample ?? 0;
+            CropPage.OriginalEndSample   = session.CropEndSample   ?? totalSamples;
+            CropPage.CropStartSample = CropPage.OriginalStartSample;
+            CropPage.CropEndSample   = CropPage.OriginalEndSample;
+        }
+        CropPage.ViewBounds = LastKnownBounds;
+        CropPage.FullData   = fullData;
+    }
+
+    // Must be started from the UI thread (continuations mutate CropPage / zoom state).
+    private async Task LoadFullDataAsync(IDatabaseService databaseService, bool waitForBackgroundSvg)
+    {
+        try
+        {
+            if (waitForBackgroundSvg)
+                await _backgroundSvgParse;
+
+            var fullData = await GetOrLoadFullDataAsync(databaseService);
+            if (fullData is null) return;
+            var analysisData = await GetOrLoadAnalysisDataAsync(databaseService);
+
+            SeedCropFromFullData(fullData);
 
             // Zoom state waited for this data — no-op if already initialised (e.g. crop apply).
-            _timeZoomRenderer.InitializeTimeZoomIfNeeded();
+            // analysisData was already cropped off-thread, so InitializeTimeZoomIfNeeded never
+            // blocks the UI thread.
+            _timeZoomRenderer.InitializeTimeZoomIfNeeded(analysisData);
         }
         catch
         {
@@ -368,6 +483,7 @@ public partial class SessionViewModel : ItemViewModelBase, IDisposable
 
     private async Task CreateCache(object? bounds, TelemetryData telemetryData, TelemetryData? fullData = null)
     {
+        _bgSvgCts?.Cancel();
         var swCache = Stopwatch.StartNew();
         var databaseService = App.Current?.Services?.GetService<IDatabaseService>();
         Debug.Assert(databaseService != null, nameof(databaseService) + " != null");
@@ -456,6 +572,7 @@ public partial class SessionViewModel : ItemViewModelBase, IDisposable
 
     public void Dispose()
     {
+        _bgSvgCts?.Cancel();
         PendingSetupChanges.Changed -= OnPendingSetupChangesChanged;
     }
 
@@ -714,22 +831,24 @@ public partial class SessionViewModel : ItemViewModelBase, IDisposable
             session.CropEndSample   = isFullRange ? null : end;
             await databaseService.PutSessionAsync(session);
 
-            var fullData = await databaseService.GetSessionPsstAsync(Id);
+            InvalidateTelemetryCache(fullAlso: false);
+            var fullData = await GetOrLoadFullDataAsync(databaseService);
             if (fullData is null) throw new Exception("Session data not found.");
+
+            var analyzeData = isFullRange
+                ? fullData
+                : await Task.Run(() => fullData.CreateCroppedCopy(start, end));
+            SetCachedTelemetry(fullData, analyzeData);
 
             CropPage.FullData   = fullData;
             CropPage.ViewBounds = LastKnownBounds;
 
-            if (isFullRange)
-                await CreateCache(LastKnownBounds, fullData);
-            else
-                await CreateCache(LastKnownBounds, fullData.CreateCroppedCopy(start, end), fullData);
+            await CreateCache(LastKnownBounds, analyzeData, fullData);
             CropPage.OriginalStartSample = start;
             CropPage.OriginalEndSample   = end;
 
             // New crop → new analysis data: rebuild zoom state + mini-map and reset the window.
-            _analysisData = null;
-            _timeZoomRenderer.InitializeTimeZoom();
+            _timeZoomRenderer.InitializeTimeZoom(analyzeData);
             _mapRenderer.Invalidate();
             _ = _mapRenderer.ReloadAsync();
             IsCropVisible = false;
@@ -853,13 +972,10 @@ public partial class SessionViewModel : ItemViewModelBase, IDisposable
             IsAnalyzingData = true;
             try
             {
-                var fullData = await databaseService.GetSessionPsstAsync(Id);
+                var fullData = await GetOrLoadFullDataAsync(databaseService);
                 if (fullData is null) return;
-                if (session.CropStartSample.HasValue && session.CropEndSample.HasValue)
-                    await CreateCache(LastKnownBounds, fullData.CreateCroppedCopy(
-                        session.CropStartSample.Value, session.CropEndSample.Value), fullData);
-                else
-                    await CreateCache(LastKnownBounds, fullData);
+                var analyzeData = await GetOrLoadAnalysisDataAsync(databaseService) ?? fullData;
+                await CreateCache(LastKnownBounds, analyzeData, fullData);
             }
             finally
             {
@@ -926,18 +1042,17 @@ public partial class SessionViewModel : ItemViewModelBase, IDisposable
             // reload it for the new one so stale entries are not re-persisted under it.
             NotesPage.LoadPending(await databaseService.GetPendingSetupChangesAsync(newSetup.Id));
 
-            var telemetryData = await databaseService.GetSessionPsstAsync(Id);
+            InvalidateTelemetryCache(fullAlso: true);
+            var telemetryData = await GetOrLoadFullDataAsync(databaseService);
             if (telemetryData != null)
             {
-                if (session.CropStartSample.HasValue && session.CropEndSample.HasValue)
-                {
-                    var cropped = telemetryData.CreateCroppedCopy(session.CropStartSample.Value, session.CropEndSample.Value);
-                    await CreateCache(LastKnownBounds, cropped, telemetryData);
-                }
-                else
-                {
-                    await CreateCache(LastKnownBounds, telemetryData);
-                }
+                var analyzeData = session.CropStartSample.HasValue && session.CropEndSample.HasValue
+                    ? await Task.Run(() => telemetryData.CreateCroppedCopy(session.CropStartSample.Value, session.CropEndSample.Value))
+                    : telemetryData;
+                SetCachedTelemetry(telemetryData, analyzeData);
+                CropPage.FullData = telemetryData;
+                await CreateCache(LastKnownBounds, analyzeData, telemetryData);
+                _timeZoomRenderer.InitializeTimeZoom(analyzeData);
             }
         }
         catch (Exception e)
@@ -997,30 +1112,21 @@ public partial class SessionViewModel : ItemViewModelBase, IDisposable
             if (_pagesPopulated && await IsCacheMetaCurrentAsync(meta))
             {
                 EnsureFullDataLoaded(databaseService);
-                _timeZoomRenderer.InitializeTimeZoomIfNeeded();
+                _timeZoomRenderer.InitializeTimeZoomIfNeeded(_analysisData);
                 _ = _mapRenderer.EnsureLoadedAsync();
                 _ = LoadAvailableTracksAsync();
                 PerfLog.Log($"load/reopen {Id}", swTotal.Elapsed.TotalMilliseconds);
                 return;
             }
 
-            var (cacheLoaded, hasVdc, hasPvc) = await LoadCache(meta);
-
-            // Use cache-row flags (hasVdc/hasPvc) instead of in-memory properties —
-            // the background lazy-load task hasn't set DamperPage/MiscPage properties yet.
-            var needsRecreate = !cacheLoaded ||
-                ((SpringPage.FrontTravelHistogram is not null || SpringPage.RearTravelHistogram is not null) && !hasVdc) ||
-                (SpringPage.TravelComparisonHistogram is not null && SpringPage.FrontRearTravelScatter is null) ||
-                !hasPvc;
-
+            var (cacheLoaded, cacheComplete) = await LoadCache(meta);
+            var needsRecreate = !cacheLoaded || !cacheComplete;
             var needsSummary = SummaryPage.RunDataRows.Count == 0;
 
             // Only hit the DB if we actually need to rebuild cache or summary.
-            // Task.Run: the blob deserialize inside GetSessionPsstAsync would otherwise run
-            // as a UI-thread continuation of this UI-initiated command.
             if (needsRecreate || needsSummary)
             {
-                var fullData = await Task.Run(() => databaseService.GetSessionPsstAsync(Id));
+                var fullData = await GetOrLoadFullDataAsync(databaseService);
 
                 if (needsRecreate)
                 {
@@ -1042,12 +1148,12 @@ public partial class SessionViewModel : ItemViewModelBase, IDisposable
                     CropPage.ViewBounds  = bounds;
                     CropPage.FullData    = fullData;
 
-                    // If crop boundaries are set, analyze the cropped slice; TravelTimeHistory always uses full data
-                    TelemetryData analyzeData;
-                    if (session.CropStartSample.HasValue && session.CropEndSample.HasValue)
-                        analyzeData = fullData.CreateCroppedCopy(session.CropStartSample.Value, session.CropEndSample.Value);
-                    else
-                        analyzeData = fullData;
+                    // If crop boundaries are set, analyze the cropped slice off the UI thread;
+                    // TravelTimeHistory always uses full data.
+                    var analyzeData = session.CropStartSample.HasValue && session.CropEndSample.HasValue
+                        ? await Task.Run(() => fullData.CreateCroppedCopy(session.CropStartSample.Value, session.CropEndSample.Value))
+                        : fullData;
+                    SetCachedTelemetry(fullData, analyzeData);
 
                     // CreateCache also populates summary and persists both
                     IsAnalyzingData = true;
@@ -1058,9 +1164,7 @@ public partial class SessionViewModel : ItemViewModelBase, IDisposable
                 {
                     // Cache was valid but summary was missing (old cache without summary_json).
                     // Respect session crop boundaries so the regenerated summary matches the cropped plots.
-                    var summarySource = session.CropStartSample.HasValue && session.CropEndSample.HasValue
-                        ? await Task.Run(() => fullData.CreateCroppedCopy(session.CropStartSample.Value, session.CropEndSample.Value))
-                        : fullData;
+                    var summarySource = await GetOrLoadAnalysisDataAsync(databaseService) ?? fullData;
                     var summaryData = await SessionSummaryBuilder.PopulateSummary(this, summarySource);
 
                     var cache = await databaseService.GetSessionCacheAsync(Id);
@@ -1097,7 +1201,7 @@ public partial class SessionViewModel : ItemViewModelBase, IDisposable
 
             // (Re)initialise the shared time-zoom state and context mini-map. No-ops while the
             // deferred full-data load is still pending — it re-triggers this on completion.
-            _timeZoomRenderer.InitializeTimeZoomIfNeeded();
+            _timeZoomRenderer.InitializeTimeZoomIfNeeded(_analysisData);
             _ = _mapRenderer.EnsureLoadedAsync();
             _ = LoadAvailableTracksAsync();
             PerfLog.Log($"load/total {Id}", swTotal.Elapsed.TotalMilliseconds);

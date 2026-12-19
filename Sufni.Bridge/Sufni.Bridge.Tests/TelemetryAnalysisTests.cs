@@ -200,4 +200,76 @@ public class TelemetryAnalysisTests
         Assert.Empty(parsed.Rear);
         Assert.Equal(0, parsed.RearDropouts);
     }
+
+    [Fact]
+    public void GetFrontRearLag_SyntheticDelayedSignal_RecoversExactLagAtHighSampleRate()
+    {
+        const int sampleRate = 860;
+        const int trueLag = 155; // ~180 ms traversal at ~6.9 m/s on 1.25 m wheelbase
+        const int n = sampleRate * 25; // 25 s so Welch cross-spectrum has plenty of segments
+
+        // Broadband terrain profile (continuous spectrum across 1-15 Hz, matching real trail input).
+        var rng = new Random(42);
+        var raw = new double[n + trueLag];
+        var state = 0.0;
+        for (var i = 0; i < raw.Length; i++)
+        {
+            // Smooth random walk / AR(1) low-pass so energy spans the entire 1-15 Hz band.
+            state = 0.94 * state + (rng.NextDouble() * 2.0 - 1.0) * 15.0;
+            raw[i] = 60.0 + state;
+        }
+
+        var front = new double[n];
+        var rear = new double[n];
+        for (var i = 0; i < n; i++)
+        {
+            front[i] = raw[i + trueLag];
+            rear[i] = raw[i]; // rear lags front by trueLag samples: rear[i + trueLag] == front[i]
+        }
+
+        var data = new TelemetryData
+        {
+            SampleRate = sampleRate,
+            Linkage = CreateLinearLinkage(160.0, 60.0),
+            Front = new Suspension { Present = true, Travel = front, Strokes = new Strokes() },
+            Rear = new Suspension { Present = true, Travel = rear, Strokes = new Strokes() }
+        };
+
+        var (lagSamples, conf, determined) = data.GetFrontRearLag();
+
+        Assert.True(determined);
+        Assert.True(conf > 0.8, $"Expected high cross-correlation confidence, got {conf}");
+        Assert.InRange(lagSamples, trueLag - 1, trueLag + 1);
+    }
+
+    [Fact]
+    public void VelocityTimeCombinedPlot_WindowedSlice_RendersCleanlyWithCorrectXLimits()
+    {
+        const int sampleRate = 200;
+        const int n = 1000; // 5 s
+        var frontVel = new double[n];
+        var rearVel = new double[n];
+        for (var i = 0; i < n; i++)
+        {
+            frontVel[i] = 500.0 * Math.Sin(2.0 * Math.PI * i / 50.0);
+            rearVel[i] = -400.0 * Math.Cos(2.0 * Math.PI * i / 50.0);
+        }
+
+        var data = new TelemetryData
+        {
+            SampleRate = sampleRate,
+            Linkage = CreateLinearLinkage(160.0, 60.0),
+            Front = new Suspension { Present = true, Travel = new double[n], Velocity = frontVel, Strokes = new Strokes() },
+            Rear = new Suspension { Present = true, Travel = new double[n], Velocity = rearVel, Strokes = new Strokes() }
+        };
+
+        var plot = new ScottPlot.Plot();
+        var chart = new Sufni.Bridge.Plots.VelocityTimeCombinedPlot(plot, windowStartSeconds: 1.5, windowEndSeconds: 3.5);
+        chart.LoadTelemetryData(data);
+
+        var svg = plot.GetSvgXml(400, 250);
+        Assert.Contains("<svg", svg);
+        Assert.Equal(1.5, plot.Axes.Bottom.Min, 6);
+        Assert.Equal(3.5, plot.Axes.Bottom.Max, 6);
+    }
 }

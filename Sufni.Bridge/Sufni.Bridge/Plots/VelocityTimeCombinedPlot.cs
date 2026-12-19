@@ -23,35 +23,49 @@ public class VelocityTimeCombinedPlot(Plot plot, double? windowStartSeconds = nu
         var sampleRate = telemetryData.SampleRate;
         var period = 1.0 / sampleRate;
 
-        var front = ToMetersPerSecond(telemetryData.Front);
-        var rear = ToMetersPerSecond(telemetryData.Rear);
-        var hasFront = front is { Length: > 0 };
-        var hasRear = rear is { Length: > 0 };
+        var rawFront = telemetryData.Front.Present && telemetryData.Front.Velocity is { Length: > 0 }
+            ? telemetryData.Front.Velocity : null;
+        var rawRear = telemetryData.Rear.Present && telemetryData.Rear.Velocity is { Length: > 0 }
+            ? telemetryData.Rear.Velocity : null;
+        var hasFront = rawFront is not null;
+        var hasRear = rawRear is not null;
         if (!hasFront && !hasRear)
             return;
 
-        var length = System.Math.Max(hasFront ? front!.Length : 0, hasRear ? rear!.Length : 0);
+        var length = System.Math.Max(hasFront ? rawFront!.Length : 0, hasRear ? rawRear!.Length : 0);
         var maxDuration = length * period;
-
-        if (hasFront)
-        {
-            var s = Plot.Add.Signal(front!, period);
-            s.Color = FrontColor;
-            s.LineWidth = 1;
-        }
-        if (hasRear)
-        {
-            var s = Plot.Add.Signal(rear!, period);
-            s.Color = RearColor;
-            s.LineWidth = 1;
-        }
 
         var (winStart, winEnd, s0, s1, hasWindow) =
             ResolveTimeWindow(windowStartSeconds, windowEndSeconds, maxDuration, sampleRate, length);
 
+        // Convert only the visible window (plus 1 sample of edge padding) to m/s instead of
+        // allocating full-session arrays on every zoom/pan render.
+        var pad0 = System.Math.Max(0, s0 - 1);
+        var pad1 = System.Math.Min(length, s1 + 1);
+        var front = ToMetersPerSecondSlice(rawFront, pad0, pad1);
+        var rear = ToMetersPerSecondSlice(rawRear, pad0, pad1);
+        var xOffset = pad0 * period;
+
+        if (front is { Length: > 0 })
+        {
+            var s = Plot.Add.Signal(front, period);
+            s.Data.XOffset = xOffset;
+            s.Color = FrontColor;
+            s.LineWidth = 1;
+        }
+        if (rear is { Length: > 0 })
+        {
+            var s = Plot.Add.Signal(rear, period);
+            s.Data.XOffset = xOffset;
+            s.Color = RearColor;
+            s.LineWidth = 1;
+        }
+
+        var localS0 = s0 - pad0;
+        var localS1 = s1 - pad0;
         double vMax = double.NegativeInfinity, vMin = double.PositiveInfinity;
-        ScanMinMax(front, s0, s1, ref vMax, ref vMin);
-        ScanMinMax(rear, s0, s1, ref vMax, ref vMin);
+        ScanMinMax(front, localS0, localS1, ref vMax, ref vMin);
+        ScanMinMax(rear, localS0, localS1, ref vMax, ref vMin);
         if (double.IsInfinity(vMax)) { vMax = 1; vMin = -1; }
 
         var span = System.Math.Max(vMax - vMin, 1e-9);
@@ -77,17 +91,21 @@ public class VelocityTimeCombinedPlot(Plot plot, double? windowStartSeconds = nu
         AddAirtimeOverlays(telemetryData.Airtimes, yTop: top, yBottom: bottom, maxDuration: overlayDuration);
 
         // Compact single-colour stats box, front/rear columns, over the shown window.
-        AddCombinedStatsBox(ComputeSideStats(front, s0, s1), ComputeSideStats(rear, s0, s1),
+        AddCombinedStatsBox(ComputeSideStats(front, localS0, localS1), ComputeSideStats(rear, localS0, localS1),
             "m/s", hasWindow ? winEnd : maxDuration, top);
     }
 
-    private static double[]? ToMetersPerSecond(Suspension side)
+    private static double[]? ToMetersPerSecondSlice(double[]? velocity, int start, int end)
     {
-        if (!side.Present || side.Velocity is not { Length: > 0 })
+        if (velocity is null || start >= velocity.Length)
             return null;
-        var v = new double[side.Velocity.Length];
-        for (int i = 0; i < v.Length; i++)
-            v[i] = side.Velocity[i] / 1000.0;
+        var hi = System.Math.Min(end, velocity.Length);
+        var len = hi - start;
+        if (len <= 0)
+            return null;
+        var v = new double[len];
+        for (int i = 0; i < len; i++)
+            v[i] = velocity[start + i] / 1000.0;
         return v;
     }
 }

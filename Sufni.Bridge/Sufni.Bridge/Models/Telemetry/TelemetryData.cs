@@ -428,9 +428,13 @@ public class TelemetryData
     /// bottom-out and so cuts the velocity exactly where the stroke ends.
     /// </summary>
     private double[] SmoothedRearWheelTravel(
-        double[] shockTravel, double travelPerLsb, WhittakerHendersonSmoother smoother)
+        double[] shockTravel, double travelPerLsb, WhittakerHendersonSmoother smoother) =>
+        SmoothedRearWheelTravelFromRepaired(RepairedShockTravel(shockTravel, travelPerLsb), smoother);
+
+    private double[] SmoothedRearWheelTravelFromRepaired(
+        double[] repairedShock, WhittakerHendersonSmoother smoother)
     {
-        var smoothedShock = smoother.Smooth(RepairedShockTravel(shockTravel, travelPerLsb));
+        var smoothedShock = smoother.Smooth(repairedShock);
         var n = smoothedShock.Length;
         var smoothedWheel = new double[n];
         for (var i = 0; i < n; i++)
@@ -698,7 +702,7 @@ public class TelemetryData
             var dt = Digitize(Rear.Travel, tbins);
             Rear.TravelBins = tbins;
 
-            var v = ComputeVelocity(SmoothedRearWheelTravel(Rear.ShockTravel, Rear.TravelPerLsb, smoother), SampleRate);
+            var v = ComputeVelocity(SmoothedRearWheelTravelFromRepaired(repairedShock, smoother), SampleRate);
             Rear.Velocity = v;
             var (vbins, dv) = DigitizeVelocity(v, Parameters.VelocityHistStep);
             Rear.VelocityBins = vbins;
@@ -762,31 +766,38 @@ public class TelemetryData
     public byte[] ReprocessVelocity()
     {
         var smoother = new WhittakerHendersonSmoother(Parameters.WhOrder, Parameters.WhLambdaFor(SampleRate));
+        var canProcessRear = Rear.Present && Linkage.MaxRearTravel > 0;
 
-        if (Front.Present)
+        void ReprocessFront()
         {
             EnsureFrontShockTravel();
 
             // A missing or invalid front geometry must not flatten previously stored travel.
             // Leave it untouched while still refreshing the derived front data below.
             var frontCoeff = Math.Sin(Linkage.HeadAngle * Math.PI / 180.0);
+            double[] wheelForVelocity;
             if (Linkage.MaxFrontTravel > 0 && frontCoeff > 0 &&
                 Front.ShockTravel is not null && Front.ShockTravel.Length == Front.Travel.Length)
             {
                 var repairedStroke = RepairedForkStroke(Front.ShockTravel, Front.TravelPerLsb);
+                wheelForVelocity = new double[repairedStroke.Length];
                 for (var i = 0; i < repairedStroke.Length; i++)
                 {
-                    Front.Travel[i] = Math.Clamp(
-                        repairedStroke[i] * frontCoeff, 0, Linkage.MaxFrontTravel);
+                    var x = repairedStroke[i] * frontCoeff;
+                    wheelForVelocity[i] = x;
+                    Front.Travel[i] = Math.Clamp(x, 0, Linkage.MaxFrontTravel);
                 }
+            }
+            else
+            {
+                wheelForVelocity = FrontWheelTravelForVelocity(Front.Travel, Front.ShockTravel, Front.TravelPerLsb);
             }
 
             var tbins = Linspace(0, Linkage.MaxFrontTravel, Parameters.TravelHistBins + 1);
             var dt = Digitize(Front.Travel, tbins);
             Front.TravelBins = tbins;
 
-            var v = ComputeVelocity(smoother.Smooth(
-                FrontWheelTravelForVelocity(Front.Travel, Front.ShockTravel, Front.TravelPerLsb)), SampleRate);
+            var v = ComputeVelocity(smoother.Smooth(wheelForVelocity), SampleRate);
             Front.Velocity = v;
             var (vbins, dv) = DigitizeVelocity(v, Parameters.VelocityHistStep);
             Front.VelocityBins = vbins;
@@ -809,7 +820,7 @@ public class TelemetryData
         // the rear channel once the blob is written back. Leave the stored rear data
         // untouched instead; the caller is expected to rehydrate the linkage from the
         // database before invoking this migration.
-        if (Rear.Present && Linkage.MaxRearTravel > 0)
+        void ReprocessRear()
         {
             // Sessions imported before ShockTravel was persisted reconstruct it from the
             // stored wheel travel via numerical inversion of the polynomial. After Reprocess
@@ -829,7 +840,7 @@ public class TelemetryData
             var dt = Digitize(Rear.Travel, tbins);
             Rear.TravelBins = tbins;
 
-            var v = ComputeVelocity(SmoothedRearWheelTravel(Rear.ShockTravel, Rear.TravelPerLsb, smoother), SampleRate);
+            var v = ComputeVelocity(SmoothedRearWheelTravelFromRepaired(repairedShock, smoother), SampleRate);
             Rear.Velocity = v;
             var (vbins, dv) = DigitizeVelocity(v, Parameters.VelocityHistStep);
             Rear.VelocityBins = vbins;
@@ -845,6 +856,17 @@ public class TelemetryData
                 Rear.Present = false;
             else
                 Rear.Strokes.Digitize(dt, dv, dvFine);
+        }
+
+        if (Front.Present && canProcessRear && Front.Travel.Length == Rear.Travel.Length)
+        {
+            smoother.EnsurePrepared(Front.Travel.Length);
+            Parallel.Invoke(ReprocessFront, ReprocessRear);
+        }
+        else
+        {
+            if (Front.Present) ReprocessFront();
+            if (canProcessRear) ReprocessRear();
         }
 
         CalculateAirTimes();
@@ -1483,14 +1505,6 @@ public class TelemetryData
             : Math.Clamp(1.0 - numerator / denominator, 0.0, 1.0);
     }
 
-    private readonly record struct GeneralizedNormalFit(
-        double Mu,
-        double AlphaCompression,
-        double AlphaRebound,
-        double Beta,
-        double Min,
-        double Max);
-
     /// <summary>
     /// Fits the generalized-normal shape by maximizing its profile log-likelihood.
     /// </summary>
@@ -1712,65 +1726,10 @@ public class TelemetryData
             : null;
     }
 
-    /// <summary>
-    /// Evaluates the generalized-normal density in log space so its normalization and tail
-    /// exponent remain numerically stable across the supported beta range.
-    /// </summary>
-    private static double GeneralizedNormalDensity(double value, double mu, double alpha, double beta)
-    {
-        var scaledDistancePower = Math.Pow(Math.Abs(value - mu) / alpha, beta);
-        var logDensity = Math.Log(beta) - Math.Log(2.0 * alpha)
-            - SpecialFunctions.GammaLn(1.0 / beta) - scaledDistancePower;
-        return Math.Exp(logDensity);
-    }
-
-    /// <summary>
-    /// Evaluates a two-sided generalized-normal density with a shared shape and separate
-    /// compression/rebound scales. The normalization is shared across both halves.
-    /// </summary>
-    private static GeneralizedNormalFit AnchorReferenceScalesToMedian(
-        double symmetricAlpha,
-        double beta,
-        double min,
-        double max,
-        double compressionMedian,
-        double reboundMedian)
-    {
-        var alphaCompression = symmetricAlpha;
-        var alphaRebound = symmetricAlpha;
-
-        // Median anchoring makes the drawn asymmetry a core-of-distribution ratio. It is
-        // intentionally distinct from the balance metric's p95 ratio when core and tails differ.
-        if (compressionMedian > 1e-6 && reboundMedian > 1e-6
-            && beta > 0 && double.IsFinite(beta))
-        {
-            var q = Math.Pow(
-                SpecialFunctions.GammaLowerRegularizedInv(1.0 / beta, 0.5),
-                1.0 / beta);
-            if (q > 0 && double.IsFinite(q) && double.IsFinite(beta / q))
-            {
-                var anchoredCompression = compressionMedian / q;
-                var anchoredRebound = reboundMedian / q;
-                if (anchoredCompression > 0 && double.IsFinite(anchoredCompression)
-                    && anchoredRebound > 0 && double.IsFinite(anchoredRebound))
-                {
-                    alphaCompression = anchoredCompression;
-                    alphaRebound = anchoredRebound;
-                }
-            }
-        }
-
-        return new GeneralizedNormalFit(
-            0.0, alphaCompression, alphaRebound, beta, min, max);
-    }
-
     public double? CalculateVelocityShapeBeta(SuspensionType type) =>
-        Memo($"velocityShapeBeta/{type}", () => CalculateVelocityReferenceFit(type)?.Beta);
+        Memo($"velocityShapeBeta/{type}", () => CalculateVelocityShapeBetaCore(type));
 
-    private GeneralizedNormalFit? CalculateVelocityReferenceFit(SuspensionType type) =>
-        Memo($"velocityReferenceFit/{type}", () => CalculateVelocityReferenceFitCore(type));
-
-    private GeneralizedNormalFit? CalculateVelocityReferenceFitCore(SuspensionType type)
+    private double? CalculateVelocityShapeBetaCore(SuspensionType type)
     {
         var suspension = type == SuspensionType.Front ? Front : Rear;
         if (!suspension.Present || suspension.Velocity is not { Length: > 0 })
@@ -1824,22 +1783,11 @@ public class TelemetryData
         {
             var symmetricFit = FitTruncatedSymmetricGeneralizedNormal(
                 sampledDeviations.AsSpan(0, sampledDeviationCount), truncationThreshold);
-            if (symmetricFit is null)
-                return null;
-
-            var fit = symmetricFit.Value;
-            var medians = CalculateVelocityMedianStatistics(type);
-            return AnchorReferenceScalesToMedian(
-                fit.Alpha,
-                fit.Beta,
-                min,
-                max,
-                medians.CompressionMedian,
-                medians.ReboundMedian);
+            return symmetricFit?.Beta;
         }
 
         // Very short or quiet sessions may not retain enough samples outside the dead band;
-        // preserve their previous untruncated fit instead of dropping the reference entirely.
+        // fall back to the untruncated symmetric fit.
         sampledDeviationCount = 0;
         var firstNonZeroDeviation = 0.0;
         sampleIndex = 0;
@@ -1862,39 +1810,8 @@ public class TelemetryData
         if (sampledDeviationCount == 0 && firstNonZeroDeviation > 0)
             sampledDeviations[sampledDeviationCount++] = firstNonZeroDeviation;
 
-        var beta = FitSymmetricGeneralizedNormal(
+        return FitSymmetricGeneralizedNormal(
             sampledDeviations.AsSpan(0, sampledDeviationCount));
-        if (beta is null)
-            return null;
-
-        // For the untruncated fallback, compute alpha over every stroke sample so the
-        // rendered density is not subsample-approximate.
-        var poweredDeviationSum = 0.0;
-        strokes = suspension.Strokes.Compressions.Concat(suspension.Strokes.Rebounds);
-        foreach (var stroke in strokes)
-        {
-            if (stroke.End < stroke.Start || stroke.Start < 0 || stroke.End >= suspension.Velocity.Length) continue;
-            for (var i = stroke.Start; i <= stroke.End; i++)
-                poweredDeviationSum += Math.Pow(Math.Abs(suspension.Velocity[i]), beta.Value);
-        }
-
-        var meanPoweredDeviation = poweredDeviationSum / n;
-        if (!(meanPoweredDeviation > 0) || !double.IsFinite(meanPoweredDeviation))
-            return null;
-
-        var alpha = Math.Exp(
-            (Math.Log(beta.Value) + Math.Log(meanPoweredDeviation)) / beta.Value);
-        if (!(alpha > 0) || !double.IsFinite(alpha))
-            return null;
-
-        var fallbackMedians = CalculateVelocityMedianStatistics(type);
-        return AnchorReferenceScalesToMedian(
-            alpha,
-            beta.Value,
-            min,
-            max,
-            fallbackMedians.CompressionMedian,
-            fallbackMedians.ReboundMedian);
     }
 
     /// <summary>
@@ -2954,7 +2871,7 @@ public class TelemetryData
     /// confidence and a determinability flag, estimated once and cached. determined=false means τ
     /// could not be pinned to a speed-plausible, coherent value; callers should treat lagSamples as 0
     /// ("no de-lag") rather than a real estimate.</summary>
-    private (int lagSamples, double conf, bool determined) GetFrontRearLag() =>
+    internal (int lagSamples, double conf, bool determined) GetFrontRearLag() =>
         Memo("frontRearLag", EstimateFrontRearLag);
 
     // Speed-plausible bounds for the traversal lag (m/s): τ = wheelbase / speed, so a 1.2 m
@@ -3021,12 +2938,41 @@ public class TelemetryData
         int ccLag = 0; double ccPeak = 0;
         if (denom > 1e-12)
         {
-            for (int lag = lagMin; lag <= lagMax; lag++)
+            // fbp/rbp are low-passed at 15 Hz (Nyquist 30 Hz), so scanning at ~120 Hz first
+            // and refining every integer lag within +/- 2 coarse steps recovers the exact peak
+            // with ~15-20x fewer multiply-adds than scanning every sample lag.
+            int coarseStep = Math.Clamp(SampleRate / 120, 1, 8);
+            if (coarseStep > 1 && lagMax - lagMin > coarseStep * 4)
             {
-                double s = 0;
-                for (int i = 0; i + lag < n; i += stride) s += fbp[i] * rbp[i + lag];
-                double cc = s / denom;
-                if (cc > ccPeak) { ccPeak = cc; ccLag = lag; }
+                int coarseStride = Math.Max(stride, coarseStep);
+                int coarseLag = lagMin;
+                double coarseBest = double.NegativeInfinity;
+                for (int lag = lagMin; lag <= lagMax; lag += coarseStep)
+                {
+                    double s = 0;
+                    for (int i = 0; i + lag < n; i += coarseStride) s += fbp[i] * rbp[i + lag];
+                    if (s > coarseBest) { coarseBest = s; coarseLag = lag; }
+                }
+
+                int fineMin = Math.Max(lagMin, coarseLag - coarseStep * 2);
+                int fineMax = Math.Min(lagMax, coarseLag + coarseStep * 2);
+                for (int lag = fineMin; lag <= fineMax; lag++)
+                {
+                    double s = 0;
+                    for (int i = 0; i + lag < n; i += stride) s += fbp[i] * rbp[i + lag];
+                    double cc = s / denom;
+                    if (cc > ccPeak) { ccPeak = cc; ccLag = lag; }
+                }
+            }
+            else
+            {
+                for (int lag = lagMin; lag <= lagMax; lag++)
+                {
+                    double s = 0;
+                    for (int i = 0; i + lag < n; i += stride) s += fbp[i] * rbp[i + lag];
+                    double cc = s / denom;
+                    if (cc > ccPeak) { ccPeak = cc; ccLag = lag; }
+                }
             }
         }
         double ccTauSec = (double)ccLag / SampleRate;

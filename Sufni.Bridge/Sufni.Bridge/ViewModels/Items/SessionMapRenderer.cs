@@ -181,10 +181,16 @@ internal sealed class SessionMapRenderer
         var needTrack = loadedTrackId != session.Track || sessionTrack is null;
         if (needTrack || telemetry is null)
         {
+            // Share the single PSST load and off-thread crop with SessionViewModel/TimeZoom
+            // instead of deserializing the blob and running CreateCroppedCopy a second time.
             TelemetryData? fullTelemetry = null;
+            TelemetryData? overlayTelemetry = null;
             try
             {
-                fullTelemetry = await Task.Run(() => databaseService.GetSessionPsstAsync(session.Id), token);
+                fullTelemetry = await viewModel.GetOrLoadFullDataAsync(databaseService);
+                token.ThrowIfCancellationRequested();
+                overlayTelemetry = await viewModel.GetOrLoadAnalysisDataAsync(databaseService);
+                token.ThrowIfCancellationRequested();
             }
             catch (OperationCanceledException)
             {
@@ -193,6 +199,7 @@ internal sealed class SessionMapRenderer
             catch
             {
                 fullTelemetry = null;
+                overlayTelemetry = null;
             }
 
             if (needTrack)
@@ -207,7 +214,7 @@ internal sealed class SessionMapRenderer
                 var points = MessagePackSerializer.Deserialize<TrackPoints>(track.Points);
                 var combinedSourceIds = await databaseService.GetCombinedSourcesAsync(session.Id);
                 isCombined = combinedSourceIds.Count > 0;
-                var slices = await BuildSlicesAsync(session, databaseService, fullTelemetry);
+                var slices = await BuildSlicesAsync(session, isCombined, databaseService, fullTelemetry);
                 cachedPoints = points;
                 cachedSlices = slices;
                 loadedTrack = track;
@@ -216,7 +223,7 @@ internal sealed class SessionMapRenderer
                 DropTiles();
             }
 
-            telemetry = ToOverlayTelemetry(session, fullTelemetry);
+            telemetry = overlayTelemetry;
         }
 
         if (sessionTrack is null || sessionTrack.IsEmpty)
@@ -258,19 +265,39 @@ internal sealed class SessionMapRenderer
         return session.CropStartSample.HasValue && session.CropEndSample.HasValue;
     }
 
-    private static TelemetryData? ToOverlayTelemetry(Session session, TelemetryData? fullTelemetry)
-    {
-        if (fullTelemetry is null) return null;
-        if (!ShouldApplyCrop(session, fullTelemetry))
-            return fullTelemetry;
-        return fullTelemetry.CreateCroppedCopy(session.CropStartSample!.Value, session.CropEndSample!.Value);
-    }
-
     private static async Task<IReadOnlyList<WallClockSlice>> BuildSlicesAsync(
         Session session,
+        bool isCombined,
         IDatabaseService databaseService,
         TelemetryData? fullTelemetry)
     {
+        // Fast path for non-combined sessions: avoid querying all sessions, combined IDs, and
+        // cached sample rates, and apply the session's own crop exactly once (FlattenAsync would
+        // also apply the leaf crop, which caused the outer crop below to double-crop single runs).
+        if (!isCombined)
+        {
+            if (session.Timestamp is null)
+                return [];
+
+            var singleStartMs = (long)session.Timestamp.Value * 1000;
+            var singleDurationMs = (long)(session.DurationSeconds ?? 0) * 1000;
+            if (ShouldApplyCrop(session, fullTelemetry))
+            {
+                var singleRate = (double)fullTelemetry!.SampleRate;
+                var cropStart = session.CropStartSample!.Value;
+                var cropEnd = session.CropEndSample!.Value;
+                if (cropEnd > cropStart)
+                {
+                    singleStartMs += (long)(cropStart / singleRate * 1000.0);
+                    singleDurationMs = (long)((cropEnd - cropStart) / singleRate * 1000.0);
+                }
+            }
+
+            return singleDurationMs > 0
+                ? [new WallClockSlice(singleStartMs, singleDurationMs, 0)]
+                : [];
+        }
+
         // Flatten first: this used to walk only one level of combined sources and treat each source
         // as one contiguous wall-clock block. For a session combined from combined sessions that
         // block covers just the first few runs, and every track after it fell outside the window
