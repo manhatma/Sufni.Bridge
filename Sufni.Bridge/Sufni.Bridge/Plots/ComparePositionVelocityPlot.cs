@@ -57,9 +57,11 @@ public class ComparePositionVelocityPlot(Plot plot, SuspensionType type) : Sufni
         }
 
         // Pass 2: draw each session's phase portrait (NaN gaps handled by Scatter).
+        // Decimate only the plotted polyline; axis-limit scan above stays on the full arrays.
         foreach (var (color, pvData) in cached)
         {
-            var scatter = Plot.Add.Scatter(pvData.Travel, pvData.Velocity);
+            var (plotTravel, plotVelocity) = PathDecimation.DecimatePolyline(pvData.Travel, pvData.Velocity);
+            var scatter = Plot.Add.Scatter(plotTravel, plotVelocity);
             scatter.MarkerStyle.IsVisible = false;
             scatter.LineStyle.IsVisible = true;
             scatter.LineStyle.Width = 1;

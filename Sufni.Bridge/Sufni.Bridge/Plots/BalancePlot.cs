@@ -14,7 +14,7 @@ public class BalancePlot(Plot plot, BalanceType type) : TelemetryPlot(plot)
             balance.FrontVelocity.Select(Math.Abs).DefaultIfEmpty(0).Max(),
             balance.RearVelocity.Select(Math.Abs).DefaultIfEmpty(0).Max());
 
-        var msd = balance.MeanSignedDeviation / maxVelocity * 100.0;
+        var msd = maxVelocity > 1e-6 ? balance.MeanSignedDeviation / maxVelocity * 100.0 : 0.0;
         var msdString = $"MSD: {msd:0.00} %";
 
         AddLabel(msdString, 100, 0, -10, -5, Alignment.LowerRight);
@@ -37,14 +37,14 @@ public class BalancePlot(Plot plot, BalanceType type) : TelemetryPlot(plot)
         var maxVelocity = Math.Max(
             balance.FrontVelocity.Select(Math.Abs).DefaultIfEmpty(0).Max(),
             balance.RearVelocity.Select(Math.Abs).DefaultIfEmpty(0).Max());
-        var roundedMaxVelocity = (int)Math.Ceiling(maxVelocity / 100.0) * 100;
+        var roundedMaxVelocity = Math.Max(100, (int)Math.Ceiling(maxVelocity / 100.0) * 100);
 
         if (type == BalanceType.Rebound)
             Plot.Axes.SetLimits(0, 100, 0, -roundedMaxVelocity);  // inverted: 0 at bottom, -max at top
         else
             Plot.Axes.SetLimits(0, 100, 0, roundedMaxVelocity);
 
-        var tickInterval = (int)Math.Ceiling(maxVelocity / 5 / 100.0) * 100;
+        var tickInterval = Math.Max(100, (int)Math.Ceiling(maxVelocity / 5 / 100.0) * 100);
         Plot.Axes.Left.TickGenerator = new NumericFixedInterval(tickInterval);
         Plot.Axes.Bottom.TickGenerator = new NumericManual(
             [0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0],
@@ -58,10 +58,15 @@ public class BalancePlot(Plot plot, BalanceType type) : TelemetryPlot(plot)
         front.MarkerStyle.FillColor = FrontColor.WithOpacity();
         front.MarkerStyle.Size = dotSize;
 
-        var frontTrend = Plot.Add.Scatter(balance.FrontTravel, balance.FrontTrend);
-        frontTrend.MarkerStyle.IsVisible = false;
-        frontTrend.LineStyle.Color = FrontColor;
-        frontTrend.LineStyle.Width = 2;
+        if (balance.FrontTravel.Count >= 2)
+        {
+            var frontTrend = Plot.Add.Scatter(
+                new[] { balance.FrontTravel[0], balance.FrontTravel[^1] },
+                new[] { balance.FrontTrend[0], balance.FrontTrend[^1] });
+            frontTrend.MarkerStyle.IsVisible = false;
+            frontTrend.LineStyle.Color = FrontColor;
+            frontTrend.LineStyle.Width = 2;
+        }
 
         var rear = Plot.Add.Scatter(balance.RearTravel, balance.RearVelocity);
         rear.LineStyle.IsVisible = false;
@@ -69,10 +74,15 @@ public class BalancePlot(Plot plot, BalanceType type) : TelemetryPlot(plot)
         rear.MarkerStyle.FillColor = RearColor.WithOpacity();
         rear.MarkerStyle.Size = dotSize;
 
-        var rearTrend = Plot.Add.Scatter(balance.RearTravel, balance.RearTrend);
-        rearTrend.MarkerStyle.IsVisible = false;
-        rearTrend.LineStyle.Color = RearColor;
-        rearTrend.LineStyle.Width = 2;
+        if (balance.RearTravel.Count >= 2)
+        {
+            var rearTrend = Plot.Add.Scatter(
+                new[] { balance.RearTravel[0], balance.RearTravel[^1] },
+                new[] { balance.RearTrend[0], balance.RearTrend[^1] });
+            rearTrend.MarkerStyle.IsVisible = false;
+            rearTrend.LineStyle.Color = RearColor;
+            rearTrend.LineStyle.Width = 2;
+        }
 
         AddStatistics(balance, roundedMaxVelocity);
 

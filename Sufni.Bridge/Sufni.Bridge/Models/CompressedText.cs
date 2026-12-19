@@ -18,7 +18,7 @@ public static class CompressedText
             return null;
         var utf8 = Encoding.UTF8.GetBytes(text);
         using var output = new MemoryStream(utf8.Length / 8);
-        using (var gzip = new GZipStream(output, CompressionLevel.Optimal, leaveOpen: true))
+        using (var gzip = new GZipStream(output, CompressionLevel.Fastest, leaveOpen: true))
             gzip.Write(utf8, 0, utf8.Length);
         return output.ToArray();
     }

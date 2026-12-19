@@ -80,7 +80,7 @@ public class CompareSpectrumPlot(
             var peakBand = disciplines is not null && disciplines.TryGetValue(data, out var discipline)
                 ? TelemetryData.BodyResonancePeakBandFor(discipline)
                 : (peakMinHz, peakMaxHz);
-            var (lo, hi) = AddSpectrum(suspension.Travel, data.SampleRate, color,
+            var (lo, hi) = AddSpectrum(data, color,
                 peakBand.Item1, peakBand.Item2);
             yMaxDb = Math.Max(yMaxDb, hi); yMinDb = Math.Min(yMinDb, lo);
             drewAny = true;
@@ -109,10 +109,10 @@ public class CompareSpectrumPlot(
         AddPeakLabels(yBottom, yTop);
     }
 
-    private (double, double) AddSpectrum(double[] signal, int sampleRate, Color color,
+    private (double, double) AddSpectrum(TelemetryData data, Color color,
         double sessionPeakMinHz, double sessionPeakMaxHz)
     {
-        var spec = TelemetryData.ComputeWelchSpectrum(signal, sampleRate, segmentLength);
+        var spec = data.GetTravelSpectrum(type, segmentLength);
         if (spec.Frequencies.Length == 0) return (FloorDb, FloorDb);
 
         var xs = new List<double>(spec.Frequencies.Length);

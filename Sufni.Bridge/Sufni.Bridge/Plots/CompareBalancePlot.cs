@@ -40,12 +40,12 @@ public class CompareBalancePlot(Plot plot) : SufniPlot(plot)
             if (sessionMaxReb > maxReb) maxReb = sessionMaxReb;
         }
 
-        var roundedMaxComp = (int)Math.Ceiling(maxComp / 100.0) * 100;
-        var roundedMaxReb = (int)Math.Ceiling(maxReb / 100.0) * 100;
+        var roundedMaxComp = Math.Max(100, (int)Math.Ceiling(maxComp / 100.0) * 100);
+        var roundedMaxReb = Math.Max(100, (int)Math.Ceiling(maxReb / 100.0) * 100);
 
         Plot.Axes.SetLimits(0, 100, -roundedMaxReb, roundedMaxComp);
 
-        var tickInterval = (int)Math.Ceiling(Math.Max(maxComp, maxReb) / 5 / 100.0) * 100;
+        var tickInterval = Math.Max(100, (int)Math.Ceiling(Math.Max(maxComp, maxReb) / 5 / 100.0) * 100);
         Plot.Axes.Left.TickGenerator = new NumericFixedInterval(tickInterval);
         Plot.Axes.Bottom.TickGenerator = new NumericManual(
             [0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0],
@@ -62,35 +62,51 @@ public class CompareBalancePlot(Plot plot) : SufniPlot(plot)
             var compBalance = data.CalculateBalance(BalanceType.Compression);
             var rebBalance = data.CalculateBalance(BalanceType.Rebound);
 
-            // Front trends: Solid
-            var frontCompTrend = Plot.Add.Scatter(
-                compBalance.FrontTravel.ToArray(), compBalance.FrontTrend.ToArray());
-            frontCompTrend.MarkerStyle.IsVisible = false;
-            frontCompTrend.LineStyle.Color = color;
-            frontCompTrend.LineStyle.Pattern = LinePattern.Solid;
-            frontCompTrend.LineStyle.Width = 2;
+            // Front trends: Solid (linear fit needs only endpoints)
+            if (compBalance.FrontTravel.Count >= 2)
+            {
+                var frontCompTrend = Plot.Add.Scatter(
+                    new[] { compBalance.FrontTravel[0], compBalance.FrontTravel[^1] },
+                    new[] { compBalance.FrontTrend[0], compBalance.FrontTrend[^1] });
+                frontCompTrend.MarkerStyle.IsVisible = false;
+                frontCompTrend.LineStyle.Color = color;
+                frontCompTrend.LineStyle.Pattern = LinePattern.Solid;
+                frontCompTrend.LineStyle.Width = 2;
+            }
 
-            var frontRebTrend = Plot.Add.Scatter(
-                rebBalance.FrontTravel.ToArray(), rebBalance.FrontTrend.ToArray());
-            frontRebTrend.MarkerStyle.IsVisible = false;
-            frontRebTrend.LineStyle.Color = color;
-            frontRebTrend.LineStyle.Pattern = LinePattern.Solid;
-            frontRebTrend.LineStyle.Width = 2;
+            if (rebBalance.FrontTravel.Count >= 2)
+            {
+                var frontRebTrend = Plot.Add.Scatter(
+                    new[] { rebBalance.FrontTravel[0], rebBalance.FrontTravel[^1] },
+                    new[] { rebBalance.FrontTrend[0], rebBalance.FrontTrend[^1] });
+                frontRebTrend.MarkerStyle.IsVisible = false;
+                frontRebTrend.LineStyle.Color = color;
+                frontRebTrend.LineStyle.Pattern = LinePattern.Solid;
+                frontRebTrend.LineStyle.Width = 2;
+            }
 
             // Rear trends: Dashed
-            var rearCompTrend = Plot.Add.Scatter(
-                compBalance.RearTravel.ToArray(), compBalance.RearTrend.ToArray());
-            rearCompTrend.MarkerStyle.IsVisible = false;
-            rearCompTrend.LineStyle.Color = color;
-            rearCompTrend.LineStyle.Pattern = LinePattern.Dashed;
-            rearCompTrend.LineStyle.Width = 2;
+            if (compBalance.RearTravel.Count >= 2)
+            {
+                var rearCompTrend = Plot.Add.Scatter(
+                    new[] { compBalance.RearTravel[0], compBalance.RearTravel[^1] },
+                    new[] { compBalance.RearTrend[0], compBalance.RearTrend[^1] });
+                rearCompTrend.MarkerStyle.IsVisible = false;
+                rearCompTrend.LineStyle.Color = color;
+                rearCompTrend.LineStyle.Pattern = LinePattern.Dashed;
+                rearCompTrend.LineStyle.Width = 2;
+            }
 
-            var rearRebTrend = Plot.Add.Scatter(
-                rebBalance.RearTravel.ToArray(), rebBalance.RearTrend.ToArray());
-            rearRebTrend.MarkerStyle.IsVisible = false;
-            rearRebTrend.LineStyle.Color = color;
-            rearRebTrend.LineStyle.Pattern = LinePattern.Dashed;
-            rearRebTrend.LineStyle.Width = 2;
+            if (rebBalance.RearTravel.Count >= 2)
+            {
+                var rearRebTrend = Plot.Add.Scatter(
+                    new[] { rebBalance.RearTravel[0], rebBalance.RearTravel[^1] },
+                    new[] { rebBalance.RearTrend[0], rebBalance.RearTrend[^1] });
+                rearRebTrend.MarkerStyle.IsVisible = false;
+                rearRebTrend.LineStyle.Color = color;
+                rearRebTrend.LineStyle.Pattern = LinePattern.Dashed;
+                rearRebTrend.LineStyle.Width = 2;
+            }
         }
 
         // Legend centered vertically (middle-right), shifted up for distance from y=0

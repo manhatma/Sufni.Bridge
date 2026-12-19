@@ -41,6 +41,7 @@ public class DamperVelocityHistogramPlot(Plot plot) : TelemetryPlot(plot)
         var step = data.Bins[1] - data.Bins[0];
         var maxY = 0.0;
 
+        var bars = new List<Bar>(data.Values.Count * TelemetryData.TravelBinsForVelocityHistogram);
         for (var i = 0; i < data.Values.Count; ++i)
         {
             double nextBarBase = 0;
@@ -53,7 +54,7 @@ public class DamperVelocityHistogramPlot(Plot plot) : TelemetryPlot(plot)
             {
                 if (data.Values[i][j] == 0) continue;
 
-                Plot.Add.Bar(new Bar
+                bars.Add(new Bar
                 {
                     Position = data.Bins[i] + step / 2.0,   // mm/s, centered on bin midpoint
                     ValueBase = nextBarBase,
@@ -68,6 +69,8 @@ public class DamperVelocityHistogramPlot(Plot plot) : TelemetryPlot(plot)
                 nextBarBase += data.Values[i][j];
             }
         }
+        if (bars.Count > 0)
+            Plot.Add.Bars(bars);
 
         var yRangeTop = System.Math.Max(1.0, maxY) * 1.3;
 

@@ -1,6 +1,4 @@
 using System.Collections.Generic;
-using System.Linq;
-using MathNet.Numerics.Statistics;
 using ScottPlot;
 using ScottPlot.TickGenerators;
 using Sufni.Bridge.Models.Telemetry;
@@ -34,17 +32,7 @@ public class VelocityHistogramPlot(Plot plot, SuspensionType type) : TelemetryPl
     private void AddStatsBox(TelemetryData telemetryData, double yRangeTop)
     {
         var stats = telemetryData.CalculateVelocityStatistics(type);
-        var suspension = type == SuspensionType.Front ? telemetryData.Front : telemetryData.Rear;
-
-        var compVels = suspension.Strokes.Compressions
-            .SelectMany(s => suspension.Velocity[s.Start..(s.End + 1)])
-            .ToList();
-        var rebVels = suspension.Strokes.Rebounds
-            .SelectMany(s => suspension.Velocity[s.Start..(s.End + 1)].Select(System.Math.Abs))
-            .ToList();
-
-        var p95Comp = compVels.Count > 0 ? compVels.Percentile(95) : 0.0;
-        var p95Reb  = rebVels.Count  > 0 ? rebVels.Percentile(95)  : 0.0;
+        var velocityP95 = telemetryData.CalculateVelocityPercentileStatistics(type);
 
         // Monospace table (row label + Avg / 95th / Max columns). Non-breaking spaces keep
         // the columns aligned in ScottPlot's SVG text rendering. Headers are centered over
@@ -62,8 +50,8 @@ public class VelocityHistogramPlot(Plot plot, SuspensionType type) : TelemetryPl
         const string gap = "\u00A0";
         var statsText =
             $"{Row("[mm/s]")}{gap}{Ctr("Avg")}{gap}{Ctr("95th")}{gap}{Ctr("Max")}\n" +
-            $"{Row("Comp")}{gap}{Num(stats.AverageCompression)}{gap}{Num(p95Comp)}{gap}{Num(stats.MaxCompression)}\n" +
-            $"{Row("Reb")}{gap}{Num(stats.AverageRebound)}{gap}{Num(-p95Reb)}{gap}{Num(stats.MaxRebound)}";
+            $"{Row("Comp")}{gap}{Num(stats.AverageCompression)}{gap}{Num(velocityP95.CompressionP95)}{gap}{Num(stats.MaxCompression)}\n" +
+            $"{Row("Reb")}{gap}{Num(stats.AverageRebound)}{gap}{Num(velocityP95.ReboundP95)}{gap}{Num(stats.MaxRebound)}";
 
         var box = Plot.Add.Text(statsText, VelocityLimitMs, yRangeTop * 0.97);
         box.LabelFontColor = StatColor;
@@ -125,6 +113,7 @@ public class VelocityHistogramPlot(Plot plot, SuspensionType type) : TelemetryPl
         var step = data.Bins[1] - data.Bins[0];
         var maxY = 0.0;
 
+        var bars = new List<Bar>(data.Values.Count * TelemetryData.TravelBinsForVelocityHistogram);
         for (var i = 0; i < data.Values.Count; ++i)
         {
             double nextBarBase = 0;
@@ -137,7 +126,7 @@ public class VelocityHistogramPlot(Plot plot, SuspensionType type) : TelemetryPl
             {
                 if (data.Values[i][j] == 0) continue;
 
-                Plot.Add.Bar(new Bar
+                bars.Add(new Bar
                 {
                     Position = (data.Bins[i] + step / 2.0) / 1000.0,   // mm/s → m/s, centered on bin midpoint
                     ValueBase = nextBarBase,
@@ -152,6 +141,8 @@ public class VelocityHistogramPlot(Plot plot, SuspensionType type) : TelemetryPl
                 nextBarBase += data.Values[i][j];
             }
         }
+        if (bars.Count > 0)
+            Plot.Add.Bars(bars);
 
         var yRangeTop = System.Math.Max(1.0, maxY) * 1.3;
 
