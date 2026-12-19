@@ -43,7 +43,7 @@ namespace Sufni.Bridge.iOS
             return true;
         }
 
-        private static void HandleIncomingUrl(NSUrl url)
+        internal static void HandleIncomingUrl(NSUrl url)
         {
             var accessing = url.StartAccessingSecurityScopedResource();
             try
