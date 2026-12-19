@@ -424,12 +424,16 @@ public partial class SessionListViewModel : ItemListViewModelBase
                     combinedVm.SubSessions.Add(sourceVm);
             }
 
-            // Add only non-source sessions to the main list
-            foreach (var (id, svm) in sessionMap)
+            // Add only non-source sessions to the main list in a single batch so DynamicData
+            // rebuilds DayGroups once instead of once per session (O(N^2) on cold start).
+            Source.Edit(updater =>
             {
-                if (!allSourceIds.Contains(id))
-                    Source.AddOrUpdate(svm);
-            }
+                foreach (var (id, svm) in sessionMap)
+                {
+                    if (!allSourceIds.Contains(id))
+                        updater.AddOrUpdate(svm);
+                }
+            });
         }
         catch (Exception e)
         {
@@ -951,12 +955,15 @@ public partial class SessionListViewModel : ItemListViewModelBase
             // Add to UI — move source sessions from main list into SubSessions.
             // List sub-sessions newest-first so the order matches the global session list.
             var newVm = new SessionViewModel(newSession, true) { IsCombinedSession = true, IsExpanded = true };
-            foreach (var svm in selected.OrderByDescending(s => s.Timestamp ?? DateTime.MinValue))
+            Source.Edit(updater =>
             {
-                newVm.SubSessions.Add(svm);
-                Source.Remove(svm);
-            }
-            Source.AddOrUpdate(newVm);
+                foreach (var svm in selected.OrderByDescending(s => s.Timestamp ?? DateTime.MinValue))
+                {
+                    newVm.SubSessions.Add(svm);
+                    updater.Remove(svm);
+                }
+                updater.AddOrUpdate(newVm);
+            });
             _combinedIds.Add(newSession.Id);
 
             // Reset combine mode
@@ -1020,6 +1027,8 @@ public partial class SessionListViewModel : ItemListViewModelBase
 
         if (selected.Count == 0) return;
 
+        var toRestore = new List<SessionViewModel>();
+        var toRemove = new List<ItemViewModelBase>();
         foreach (var item in selected)
         {
             if (item is SessionViewModel { IsCombinedSession: true } combinedVm)
@@ -1029,17 +1038,23 @@ public partial class SessionListViewModel : ItemListViewModelBase
                 await databaseService.DeleteSessionAsync(combinedVm.Id);
                 _combinedIds.Remove(combinedVm.Id);
 
-                foreach (var sub in combinedVm.SubSessions)
-                    Source.AddOrUpdate(sub);
-
-                Source.Remove(combinedVm);
+                toRestore.AddRange(combinedVm.SubSessions);
+                toRemove.Add(combinedVm);
             }
             else
             {
-                Source.Remove(item);
+                toRemove.Add(item);
                 await databaseService.DeleteSessionAsync(item.Id);
             }
         }
+
+        Source.Edit(updater =>
+        {
+            foreach (var sub in toRestore)
+                updater.AddOrUpdate(sub);
+            foreach (var item in toRemove)
+                updater.Remove(item);
+        });
 
         // Reset delete mode
         IsDeleteMode = false;

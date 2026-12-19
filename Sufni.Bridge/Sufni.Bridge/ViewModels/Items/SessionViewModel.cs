@@ -26,7 +26,7 @@ using static Sufni.Bridge.Extensions.SvgHelpers;
 
 namespace Sufni.Bridge.ViewModels.Items;
 
-public partial class SessionViewModel : ItemViewModelBase
+public partial class SessionViewModel : ItemViewModelBase, IDisposable
 {
     // Increment when plot visuals change to force cache regeneration on all sessions.
     internal const int CurrentPlotVersion = 249;
@@ -81,6 +81,7 @@ public partial class SessionViewModel : ItemViewModelBase
     // non-Spring SVGs, awaited by the full-data load below so the blob deserialize doesn't
     // compete with the parse burst. _fullDataLoad: in-flight deferred telemetry-blob load.
     private bool _pagesPopulated;
+    private bool _pendingLoaded;
     private Task _backgroundSvgParse = Task.CompletedTask;
     private Task? _fullDataLoad;
 
@@ -444,10 +445,18 @@ public partial class SessionViewModel : ItemViewModelBase
         NotesPage.PersistPendingAsync = PersistPendingAsync;
 
         // Other VMs (or the import flow) can update this setup's pending row; reload
-        // ours so a stale list doesn't linger after the row is cleared on import.
+        // ours once this session has been opened so a stale list doesn't linger.
         PendingSetupChanges.Changed += OnPendingSetupChangesChanged;
 
-        _ = ResetImplementation();
+        // Populate synchronous fields only; pending setup changes are loaded on first open
+        // in Loaded() instead of firing one SQLite query per session during cold startup.
+        ApplySessionMetadata();
+        IsDirty = !IsInDatabase;
+    }
+
+    public void Dispose()
+    {
+        PendingSetupChanges.Changed -= OnPendingSetupChangesChanged;
     }
 
     private async Task PersistPendingAsync()
@@ -464,10 +473,23 @@ public partial class SessionViewModel : ItemViewModelBase
 
     private async void OnPendingSetupChangesChanged(object? sender, Guid setupId)
     {
-        if (session.Setup != setupId) return;
+        if (!_pendingLoaded || session.Setup != setupId) return;
         var dbSvc = App.Current?.Services?.GetService<IDatabaseService>();
         if (dbSvc is null) return;
         var pending = await dbSvc.GetPendingSetupChangesAsync(setupId);
+        Dispatcher.UIThread.Post(() => NotesPage.LoadPending(pending));
+    }
+
+    private async Task LoadPendingChangesAsync(IDatabaseService databaseService)
+    {
+        if (session.Setup is not { } setupId)
+        {
+            _pendingLoaded = true;
+            return;
+        }
+
+        var pending = await databaseService.GetPendingSetupChangesAsync(setupId);
+        _pendingLoaded = true;
         Dispatcher.UIThread.Post(() => NotesPage.LoadPending(pending));
     }
 
@@ -541,7 +563,7 @@ public partial class SessionViewModel : ItemViewModelBase
         }
     }
 
-    protected override async Task ResetImplementation()
+    private void ApplySessionMetadata()
     {
         Id = session.Id;
         Name = session.Name;
@@ -550,6 +572,11 @@ public partial class SessionViewModel : ItemViewModelBase
         PopulateNotesSetup();
 
         Timestamp = DateTimeOffset.FromUnixTimeSeconds(session.Timestamp ?? 0).LocalDateTime;
+    }
+
+    protected override async Task ResetImplementation()
+    {
+        ApplySessionMetadata();
 
         if (session.Setup is { } setupId)
         {
@@ -557,6 +584,7 @@ public partial class SessionViewModel : ItemViewModelBase
             if (databaseService != null)
             {
                 var pending = await databaseService.GetPendingSetupChangesAsync(setupId);
+                _pendingLoaded = true;
                 NotesPage.LoadPending(pending);
             }
         }
@@ -933,6 +961,9 @@ public partial class SessionViewModel : ItemViewModelBase
                 PopulateNotesSetup();
             var databaseService = App.Current?.Services?.GetService<IDatabaseService>();
             Debug.Assert(databaseService != null, nameof(databaseService) + " != null");
+
+            if (!_pendingLoaded)
+                _ = LoadPendingChangesAsync(databaseService);
 
             var mainPagesViewModel = App.Current?.Services?.GetService<MainPagesViewModel>();
             if (mainPagesViewModel != null)
