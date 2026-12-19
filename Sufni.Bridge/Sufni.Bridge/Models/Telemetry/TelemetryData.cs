@@ -226,6 +226,9 @@ public class TelemetryData
 
     private static double[] Linspace(double min, double max, int num)
     {
+        if (num <= 0) return [];
+        if (num == 1) return [min];
+
         var step = (max - min) / (num - 1);
         var bins = new double[num];
 
@@ -233,6 +236,9 @@ public class TelemetryData
         {
             bins[i] = min + step * i;
         }
+        // Pin exact upper endpoint so floating-point accumulation (step * (num - 1) < max by 1 ULP)
+        // never pushes samples clamped to max past bins[^1].
+        bins[^1] = max;
 
         return bins;
     }
@@ -240,6 +246,9 @@ public class TelemetryData
     private static int[] Digitize(double[] data, double[] bins)
     {
         var inds = new int[data.Length];
+        if (bins.Length < 2) return inds;
+
+        var maxBin = bins.Length - 2;
         for (var k = 0; k < data.Length; k++)
         {
             var i = Array.BinarySearch(bins, data[k]);
@@ -247,11 +256,11 @@ public class TelemetryData
             // If current value is not exactly a bin boundary, we subtract 1 to make
             // the digitized slice indexed from 0 instead of 1. We do the same if a
             // value would exceed existing bins.
-            if (data[k] >= bins[^1] || Math.Abs(data[k] - bins[i]) > 0.0001)
+            if (i >= bins.Length || data[k] >= bins[^1] || Math.Abs(data[k] - bins[i]) > 0.0001)
             {
                 i -= 1;
             }
-            inds[k] = i;
+            inds[k] = Math.Clamp(i, 0, maxBin);
         }
         return inds;
     }
@@ -554,10 +563,14 @@ public class TelemetryData
 
     private static (double[], int[]) DigitizeVelocity(double[] v, double step)
     {
+        if (v.Length == 0 || !(step > 0))
+            return ([0.0, step > 0 ? step : 1.0], []);
+
         // 0 lies on a bin edge — negative and positive velocities get separate bins
         var mn = Math.Floor(v.Min() / step) * step;
         var mx = (Math.Floor(v.Max() / step) + 1) * step;
-        var bins = Linspace(mn, mx, (int)((mx - mn) / step) + 1);
+        var count = Math.Max(1, (int)Math.Round((mx - mn) / step));
+        var bins = Linspace(mn, mn + count * step, count + 1);
         var data = Digitize(v, bins);
         return (bins, data);
     }
@@ -999,6 +1012,7 @@ public class TelemetryData
         }
 
         cropped.CalculateAirTimes();
+        cropped.ProcessingVersion = CurrentProcessingVersion;
         return cropped;
     }
 
@@ -1130,7 +1144,8 @@ public class TelemetryData
     {
         var suspension = type == SuspensionType.Front ? Front : Rear;
 
-        var hist = new double[suspension.TravelBins.Length - 1];
+        var histLen = Math.Max(0, suspension.TravelBins.Length - 1);
+        var hist = new double[histLen];
         var totalCount = 0;
 
         foreach (var s in suspension.Strokes.Compressions.Concat(suspension.Strokes.Rebounds).Concat(suspension.Strokes.Idlings))
@@ -1138,11 +1153,16 @@ public class TelemetryData
             totalCount += s.Stat.Count;
             foreach (var d in s.DigitizedTravel)
             {
-                hist[d] += 1;
+                if (d >= 0 && d < histLen)
+                    hist[d] += 1;
             }
         }
 
-        hist = hist.Select(value => value / totalCount * 100.0).ToArray();
+        if (totalCount > 0)
+        {
+            for (var i = 0; i < hist.Length; i++)
+                hist[i] = hist[i] / totalCount * 100.0;
+        }
 
         return new HistogramData(
             suspension.TravelBins.ToList().GetRange(0, suspension.TravelBins.Length), [.. hist]);
@@ -1278,35 +1298,37 @@ public class TelemetryData
         var suspension = type == SuspensionType.Front ? Front : Rear;
 
         var srcBins = suspension.TravelBins.Length - 1;
-        var hist = new double[suspension.VelocityBins.Length - 1][];
+        var histLen = Math.Max(0, suspension.VelocityBins.Length - 1);
+        var hist = new double[histLen][];
         for (var i = 0; i < hist.Length; i++)
         {
             hist[i] = Generate.Zeros(TravelBinsForVelocityHistogram);
         }
 
         var totalCount = 0;
-        foreach (var s in suspension.Strokes.Compressions.Concat(suspension.Strokes.Rebounds))
+        if (srcBins > 0 && histLen > 0)
         {
-            totalCount += s.Stat.Count;
-            for (int i = 0; i < s.Stat.Count; ++i)
+            foreach (var s in suspension.Strokes.Compressions.Concat(suspension.Strokes.Rebounds))
             {
-                var vbin = Math.Clamp(s.DigitizedVelocity[i], 0, hist.Length - 1);
-                var tbin = Math.Clamp(s.DigitizedTravel[i] * TravelBinsForVelocityHistogram / srcBins, 0, TravelBinsForVelocityHistogram - 1);
-                hist[vbin][tbin] += 1;
+                totalCount += s.Stat.Count;
+                for (int i = 0; i < s.Stat.Count; ++i)
+                {
+                    var vbin = Math.Clamp(s.DigitizedVelocity[i], 0, histLen - 1);
+                    var tbin = Math.Clamp(s.DigitizedTravel[i] * TravelBinsForVelocityHistogram / srcBins, 0, TravelBinsForVelocityHistogram - 1);
+                    hist[vbin][tbin] += 1;
+                }
             }
         }
 
-        var largestBin = 0.0;
-        foreach (var travelHist in hist)
+        if (totalCount > 0)
         {
-            var travelSum = 0.0;
-            for (var j = 0; j < TravelBinsForVelocityHistogram; j++)
+            foreach (var travelHist in hist)
             {
-                travelHist[j] = travelHist[j] / totalCount * 100.0;
-                travelSum += travelHist[j];
+                for (var j = 0; j < TravelBinsForVelocityHistogram; j++)
+                {
+                    travelHist[j] = travelHist[j] / totalCount * 100.0;
+                }
             }
-
-            largestBin = Math.Max(travelSum, largestBin);
         }
 
         return new StackedHistogramData(
@@ -1947,7 +1969,7 @@ public class TelemetryData
         // following rebound as well would double the single event at the reversal point.
         var bo = suspension.Strokes.Compressions.Sum(s => s.Stat.Bottomouts);
 
-        return new TravelStatistics(mx, sum / count, bo);
+        return new TravelStatistics(mx, count > 0 ? sum / count : 0.0, bo);
     }
 
     /// <summary>
@@ -2028,12 +2050,26 @@ public class TelemetryData
     private VelocityPercentileStatistics CalculateVelocityPercentileStatisticsCore(SuspensionType type)
     {
         var suspension = type == SuspensionType.Front ? Front : Rear;
-        var compression = suspension.Strokes.Compressions
-            .SelectMany(s => suspension.Velocity[s.Start..(s.End + 1)])
-            .ToList();
-        var rebound = suspension.Strokes.Rebounds
-            .SelectMany(s => suspension.Velocity[s.Start..(s.End + 1)].Select(Math.Abs))
-            .ToList();
+        var velocity = suspension.Velocity;
+        var compression = new List<double>();
+        var rebound = new List<double>();
+
+        // Classify active stroke samples by actual velocity sign so sub-15 mm micro-oscillations
+        // absorbed into an opposite-direction stroke by FilterStrokes never contaminate the other side.
+        foreach (var s in suspension.Strokes.Compressions.Concat(suspension.Strokes.Rebounds))
+        {
+            if (s.End < s.Start || s.Start < 0 || s.End >= velocity.Length)
+                continue;
+            for (var i = s.Start; i <= s.End; i++)
+            {
+                var v = velocity[i];
+                if (v > 0)
+                    compression.Add(v);
+                else if (v < 0)
+                    rebound.Add(-v);
+            }
+        }
+
         return new VelocityPercentileStatistics(
             compression.Count > 0 ? compression.Percentile(95) : 0.0,
             rebound.Count > 0 ? -rebound.Percentile(95) : 0.0);
@@ -2045,12 +2081,24 @@ public class TelemetryData
     private VelocityMedianStatistics CalculateVelocityMedianStatisticsCore(SuspensionType type)
     {
         var suspension = type == SuspensionType.Front ? Front : Rear;
-        var compression = suspension.Strokes.Compressions
-            .SelectMany(s => suspension.Velocity[s.Start..(s.End + 1)])
-            .ToList();
-        var rebound = suspension.Strokes.Rebounds
-            .SelectMany(s => suspension.Velocity[s.Start..(s.End + 1)].Select(Math.Abs))
-            .ToList();
+        var velocity = suspension.Velocity;
+        var compression = new List<double>();
+        var rebound = new List<double>();
+
+        foreach (var s in suspension.Strokes.Compressions.Concat(suspension.Strokes.Rebounds))
+        {
+            if (s.End < s.Start || s.Start < 0 || s.End >= velocity.Length)
+                continue;
+            for (var i = s.Start; i <= s.End; i++)
+            {
+                var v = velocity[i];
+                if (v > 0)
+                    compression.Add(v);
+                else if (v < 0)
+                    rebound.Add(-v);
+            }
+        }
+
         return new VelocityMedianStatistics(
             compression.Count > 0 ? compression.Median() : 0.0,
             rebound.Count > 0 ? rebound.Median() : 0.0);
@@ -2073,36 +2121,41 @@ public class TelemetryData
     private VelocityStatistics CalculateVelocityStatisticsCore(SuspensionType type)
     {
         var suspension = type == SuspensionType.Front ? Front : Rear;
+        var velocity = suspension.Velocity;
 
         var csum = 0.0;
-        var ccount = 0.0;
+        var ccount = 0L;
         var maxc = 0.0;
-        foreach (var compression in suspension.Strokes.Compressions)
-        {
-            csum += compression.Stat.SumVelocity;
-            ccount += compression.Stat.Count;
-            if (compression.Stat.MaxVelocity > maxc)
-            {
-                maxc = compression.Stat.MaxVelocity;
-            }
-        }
         var rsum = 0.0;
-        var rcount = 0.0;
+        var rcount = 0L;
         var maxr = 0.0;
-        foreach (var rebound in suspension.Strokes.Rebounds)
+
+        foreach (var stroke in suspension.Strokes.Compressions.Concat(suspension.Strokes.Rebounds))
         {
-            rsum += rebound.Stat.SumVelocity;
-            rcount += rebound.Stat.Count;
-            if (rebound.Stat.MaxVelocity < maxr)
+            if (stroke.End < stroke.Start || stroke.Start < 0 || stroke.End >= velocity.Length)
+                continue;
+            for (var i = stroke.Start; i <= stroke.End; i++)
             {
-                maxr = rebound.Stat.MaxVelocity;
+                var v = velocity[i];
+                if (v > 0)
+                {
+                    csum += v;
+                    ccount++;
+                    if (v > maxc) maxc = v;
+                }
+                else if (v < 0)
+                {
+                    rsum += v;
+                    rcount++;
+                    if (v < maxr) maxr = v;
+                }
             }
         }
 
         return new VelocityStatistics(
-            rsum / rcount,
+            rcount > 0 ? rsum / rcount : 0.0,
             maxr,
-            csum / ccount,
+            ccount > 0 ? csum / ccount : 0.0,
             maxc);
     }
 
@@ -2114,48 +2167,31 @@ public class TelemetryData
         var totalCount = 0.0;
         var lsc = 0.0;
         var hsc = 0.0;
-
-        // Process compressions
-        foreach (var compression in suspension.Strokes.Compressions)
-        {
-            if (compression.End < compression.Start || compression.Start < 0 || compression.End >= velocity.Length)
-                continue;
-            for (int i = compression.Start; i <= compression.End; i++)
-            {
-                if (Math.Abs(velocity[i]) <= deadBand)
-                    continue;
-                totalCount++;
-                if (velocity[i] < highSpeedThreshold)
-                {
-                    lsc++;
-                }
-                else
-                {
-                    hsc++;
-                }
-            }
-        }
-
         var lsr = 0.0;
         var hsr = 0.0;
 
-        // Process rebounds
-        foreach (var rebound in suspension.Strokes.Rebounds)
+        foreach (var stroke in suspension.Strokes.Compressions.Concat(suspension.Strokes.Rebounds))
         {
-            if (rebound.End < rebound.Start || rebound.Start < 0 || rebound.End >= velocity.Length)
+            if (stroke.End < stroke.Start || stroke.Start < 0 || stroke.End >= velocity.Length)
                 continue;
-            for (int i = rebound.Start; i <= rebound.End; i++)
+            for (int i = stroke.Start; i <= stroke.End; i++)
             {
-                if (Math.Abs(velocity[i]) <= deadBand)
-                    continue;
-                totalCount++;
-                if (velocity[i] > -highSpeedThreshold)
+                var v = velocity[i];
+                if (v > deadBand)
                 {
-                    lsr++;
+                    totalCount++;
+                    if (v < highSpeedThreshold)
+                        lsc++;
+                    else
+                        hsc++;
                 }
-                else
+                else if (v < -deadBand)
                 {
-                    hsr++;
+                    totalCount++;
+                    if (v > -highSpeedThreshold)
+                        lsr++;
+                    else
+                        hsr++;
                 }
             }
         }
@@ -2371,6 +2407,27 @@ public class TelemetryData
 
     private static Func<double, double> FitPolynomial(double[] x, double[] y)
     {
+        if (x.Length == 0 || y.Length == 0)
+            return _ => 0.0;
+        if (x.Length == 1)
+            return _ => y[0];
+
+        var x0 = x[0];
+        var hasSpread = false;
+        for (var i = 1; i < x.Length; i++)
+        {
+            if (Math.Abs(x[i] - x0) > 1e-9)
+            {
+                hasSpread = true;
+                break;
+            }
+        }
+        if (!hasSpread)
+        {
+            var mean = y.Average();
+            return _ => mean;
+        }
+
         var coefficients = Fit.Polynomial(x, y, 1);
         return t => coefficients[1] * t + coefficients[0];
     }
@@ -2388,7 +2445,7 @@ public class TelemetryData
 
         foreach (var s in strokes)
         {
-            t.Add(s.Stat.MaxTravel / travelMax * 100);
+            t.Add(travelMax > 0 ? s.Stat.MaxTravel / travelMax * 100 : 0.0);
 
             // Rebound velocities are negative, compression velocities are positive.
             v.Add(s.Stat.MaxVelocity);

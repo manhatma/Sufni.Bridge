@@ -1056,8 +1056,12 @@ public partial class SessionViewModel : ItemViewModelBase, IDisposable
                 }
                 else if (fullData is not null && needsSummary)
                 {
-                    // Cache was valid but summary was missing (old cache without summary_json)
-                    var summaryData = await SessionSummaryBuilder.PopulateSummary(this, fullData);
+                    // Cache was valid but summary was missing (old cache without summary_json).
+                    // Respect session crop boundaries so the regenerated summary matches the cropped plots.
+                    var summarySource = session.CropStartSample.HasValue && session.CropEndSample.HasValue
+                        ? await Task.Run(() => fullData.CreateCroppedCopy(session.CropStartSample.Value, session.CropEndSample.Value))
+                        : fullData;
+                    var summaryData = await SessionSummaryBuilder.PopulateSummary(this, summarySource);
 
                     var cache = await databaseService.GetSessionCacheAsync(Id);
                     if (cache is not null)

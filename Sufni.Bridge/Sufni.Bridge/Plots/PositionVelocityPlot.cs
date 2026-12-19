@@ -26,10 +26,17 @@ public class PositionVelocityPlot(Plot plot, SuspensionType type) : TelemetryPlo
                 ? telemetryData.CalculateForkPositionVelocityData()
                 : telemetryData.CalculatePositionVelocityData(type);
         var maxTravel = useDamperTravel
-            ? telemetryData.Linkage.MaxRearStroke!.Value
+            ? telemetryData.Linkage.MaxRearStroke ?? 0
             : useForkTravel
-                ? telemetryData.Linkage.MaxFrontStroke!.Value
+                ? telemetryData.Linkage.MaxFrontStroke ?? 0
                 : telemetryData.Linkage.MaxRearTravel;
+        if (!(maxTravel > 0) || !double.IsFinite(maxTravel))
+        {
+            var dataMax = 0.0;
+            foreach (var t in data.Travel)
+                if (double.IsFinite(t) && t > dataMax) dataMax = t;
+            maxTravel = dataMax > 0 ? dataMax : 1.0;
+        }
         var color = type == SuspensionType.Front ? FrontColor : RearColor;
 
         var velocityMaxPositive = 0.0;

@@ -106,9 +106,10 @@ public class VelocityTimeCroppedPlot(Plot plot, SuspensionType type,
 
         // Session-global airtime bands (no labels) for navigation context, matching the base travel
         // view. Prominent so brief jumps in long sessions stay visible; labels only in the zoom view.
-        if (maxDuration > 0)
+        var overlayDuration = hasWindow ? winEnd - winStart : maxDuration;
+        if (overlayDuration > 0)
             AddAirtimeOverlays(telemetryData.Airtimes, yTop: top, yBottom: bottom,
-                maxDuration: maxDuration, withLabels: false, fillAlpha: 0.45, minWidthPx: 3);
+                maxDuration: overlayDuration, withLabels: false, fillAlpha: 0.45, minWidthPx: 3);
 
         static string L(string label) =>
             label.PadRight(6).Replace(' ', ' ');

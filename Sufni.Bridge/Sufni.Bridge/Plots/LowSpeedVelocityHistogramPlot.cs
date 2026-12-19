@@ -89,7 +89,7 @@ public class LowSpeedVelocityHistogramPlot(Plot plot, SuspensionType type, doubl
             type,
             step,
             deadBand,
-            highSpeedThreshold + step / 2.0);
+            highSpeedThreshold);
         var color = type == SuspensionType.Front ? FrontColor : RearColor;
         var label = Plot.Add.Text(
             $"Sym: {symmetry:0.00}",

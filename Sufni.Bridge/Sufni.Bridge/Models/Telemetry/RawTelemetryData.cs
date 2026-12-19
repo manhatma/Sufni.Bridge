@@ -48,11 +48,18 @@ public class RawTelemetryData
             throw new Exception("SST data contains no records");
         }
 
-        // Channel presence is decided from the first record only (0xffff = channel absent).
-        var firstFork = U16(sstData, HeaderSize);
-        var firstShock = U16(sstData, HeaderSize + 2);
-        var hasFront = firstFork != 0xffff;
-        var hasRear = firstShock != 0xffff;
+        // Channel presence: a channel is present if any record has a non-dropout sample.
+        // Checking only record 0 would drop an entire channel whenever the first sample is a dropout.
+        var hasFront = false;
+        var hasRear = false;
+        for (var i = 0; i < count && (!hasFront || !hasRear); i++)
+        {
+            var offset = HeaderSize + i * RecordSize;
+            if (!hasFront && U16(sstData, offset) != 0xffff)
+                hasFront = true;
+            if (!hasRear && U16(sstData, offset + 2) != 0xffff)
+                hasRear = true;
+        }
 
         Front = hasFront ? new ushort[count] : [];
         Rear = hasRear ? new ushort[count] : [];
@@ -71,10 +78,10 @@ public class RawTelemetryData
 
     /// <summary>
     /// Replaces dropout records (0xffff) by linear interpolation between the neighbouring valid
-    /// samples; a trailing run holds the last valid value. Holding the last value across every
-    /// gap would create a plateau followed by a step, which differentiation turns into a
-    /// velocity spike about twice as high as the real motion across the gap. The first record
-    /// of a present channel is valid by definition (it decides channel presence).
+    /// samples; a leading run holds the first valid value and a trailing run holds the last valid
+    /// value. Holding the last value across interior gaps would create a plateau followed by a
+    /// step, which differentiation turns into a velocity spike about twice as high as the real
+    /// motion across the gap.
     /// Returns the number of replaced samples.
     /// </summary>
     private static int FillDropouts(ushort[] samples)
@@ -89,7 +96,12 @@ public class RawTelemetryData
                 continue;
             }
 
-            if (lastValid >= 0 && i - lastValid > 1)
+            if (lastValid < 0)
+            {
+                for (var j = 0; j < i; j++)
+                    samples[j] = samples[i];
+            }
+            else if (i - lastValid > 1)
             {
                 double from = samples[lastValid];
                 double to = samples[i];

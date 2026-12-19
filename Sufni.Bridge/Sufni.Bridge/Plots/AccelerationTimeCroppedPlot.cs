@@ -127,12 +127,13 @@ public class AccelerationTimeCroppedPlot(Plot plot, SuspensionType type,
 
         // Session-global airtime bands (no labels) for navigation context, matching the base travel
         // view. Prominent so brief jumps in long sessions stay visible; labels only in the zoom view.
-        if (duration > 0)
+        var overlayDuration = hasWindow ? winEnd - winStart : duration;
+        if (overlayDuration > 0)
             AddAirtimeOverlays(telemetryData.Airtimes, yTop: top, yBottom: bottom,
-                maxDuration: duration, withLabels: false, fillAlpha: 0.45, minWidthPx: 3);
+                maxDuration: overlayDuration, withLabels: false, fillAlpha: 0.45, minWidthPx: 3);
 
         // Legend — upper-left corner
-        var legend = Plot.Add.Text(prefix, 0, top);
+        var legend = Plot.Add.Text(prefix, hasWindow ? winStart : 0, top);
         legend.LabelFontColor = color;
         legend.LabelFontSize = 12;
         legend.LabelAlignment = Alignment.UpperLeft;
