@@ -254,13 +254,16 @@ public class LeverageRatioData
             var wheel = reader.GetField<double>("Wheel_T");
             var leverage = reader.GetField<double>("Leverage_R");
 
-            if (prevWheel.HasValue && prevLeverage is > 0)
-            {
-                shock += (wheel - prevWheel.Value) / prevLeverage.Value;
-            }
-            else if (prevWheel.HasValue)
+            if (!double.IsFinite(wheel) || !double.IsFinite(leverage) || leverage <= 0)
             {
                 SkippedRows++;
+                continue;
+            }
+
+            if (prevWheel.HasValue && prevLeverage.HasValue)
+            {
+                // Trapezoidal integration of ds = dw / LR(w) over [prevWheel, wheel].
+                shock += 0.5 * (1.0 / prevLeverage.Value + 1.0 / leverage) * (wheel - prevWheel.Value);
             }
 
             WheelTravel.Add(wheel);
@@ -366,13 +369,16 @@ public class LeverageRatioData
             var wheel = d[0];
             var leverage = d[1];
 
-            if (prevWheel.HasValue && prevLeverage is > 0)
-            {
-                shock += (wheel - prevWheel.Value) / prevLeverage.Value;
-            }
-            else if (prevWheel.HasValue)
+            if (!double.IsFinite(wheel) || !double.IsFinite(leverage) || leverage <= 0)
             {
                 SkippedRows++;
+                continue;
+            }
+
+            if (prevWheel.HasValue && prevLeverage.HasValue)
+            {
+                // Trapezoidal integration of ds = dw / LR(w) over [prevWheel, wheel].
+                shock += 0.5 * (1.0 / prevLeverage.Value + 1.0 / leverage) * (wheel - prevWheel.Value);
             }
 
             WheelTravel.Add(wheel);

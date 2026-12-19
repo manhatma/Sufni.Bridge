@@ -24,7 +24,9 @@ public class FrontRearTravelScatterPlot(Plot plot) : TelemetryPlot(plot)
         Plot.Axes.Left.Label.Text = "Front suspension travel (%)";
 
         var count = Math.Min(telemetryData.Front.Travel.Length, telemetryData.Rear.Travel.Length);
-        if (count == 0)
+        var maxFront = telemetryData.Linkage.MaxFrontTravel;
+        var maxRear = telemetryData.Linkage.MaxRearTravel;
+        if (count == 0 || !(maxFront > 0) || !(maxRear > 0))
         {
             return;
         }
@@ -37,8 +39,8 @@ public class FrontRearTravelScatterPlot(Plot plot) : TelemetryPlot(plot)
         var front = new double[sampledCount];
         for (int i = 0, j = 0; i < count && j < sampledCount; i += stride, j++)
         {
-            rear[j] = telemetryData.Rear.Travel[i] / telemetryData.Linkage.MaxRearTravel * 100.0;
-            front[j] = telemetryData.Front.Travel[i] / telemetryData.Linkage.MaxFrontTravel * 100.0;
+            rear[j] = telemetryData.Rear.Travel[i] / maxRear * 100.0;
+            front[j] = telemetryData.Front.Travel[i] / maxFront * 100.0;
         }
 
         AddDensityMarkers(rear, front);
@@ -49,15 +51,16 @@ public class FrontRearTravelScatterPlot(Plot plot) : TelemetryPlot(plot)
         oneToOne.LineStyle.Width = 2;
         oneToOne.LineStyle.Pattern = LinePattern.Dashed;
 
-        var denominator = rear.Select(v => v * v).Sum();
-        if (denominator > 0)
+        var slope = ComputeOriginRmaSlope(
+            telemetryData.Front.Travel, maxFront,
+            telemetryData.Rear.Travel, maxRear);
+        if (slope.HasValue)
         {
-            var slope = rear.Zip(front, (x, y) => x * y).Sum() / denominator;
-            var trend = Plot.Add.Scatter(new double[] { 0.0, 100.0 }, new double[] { 0.0, 100.0 * slope });
+            var trend = Plot.Add.Scatter(new double[] { 0.0, 100.0 }, new double[] { 0.0, 100.0 * slope.Value });
             trend.MarkerStyle.IsVisible = false;
             trend.LineStyle.Color = Color.FromHex("#e5df12");
             trend.LineStyle.Width = 2;
-            AddLabel($"a={slope:0.00}", 100, 0, -10, -10, Alignment.LowerRight, "#e5df12");
+            AddLabel($"a={slope.Value:0.00}", 100, 0, -10, -10, Alignment.LowerRight, "#e5df12");
         }
 
         Plot.Axes.SetLimits(0, 100, 0, 100);
@@ -67,6 +70,39 @@ public class FrontRearTravelScatterPlot(Plot plot) : TelemetryPlot(plot)
         Plot.Axes.Left.TickGenerator = new NumericManual(
             [0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0],
             ["0", "10", "20", "30", "40", "50", "60", "70", "80", "90", "100"]);
+    }
+
+    /// <summary>
+    /// Origin-forced Reduced Major Axis (geometric-mean / RMS ratio) slope between front and rear
+    /// travel percentages. Unlike OLS (sum(F*R)/sum(R^2)), RMA is symmetric under F/R swap and
+    /// does not suffer attenuation bias toward &lt; 1 from the front-to-rear wheel timing lag.
+    /// </summary>
+    internal static double? ComputeOriginRmaSlope(
+        double[] frontTravel, double maxFrontTravel,
+        double[] rearTravel, double maxRearTravel)
+    {
+        if (!(maxFrontTravel > 0) || !(maxRearTravel > 0))
+            return null;
+
+        var count = Math.Min(frontTravel.Length, rearTravel.Length);
+        if (count == 0)
+            return null;
+
+        var invFront = 100.0 / maxFrontTravel;
+        var invRear = 100.0 / maxRearTravel;
+        var sumF2 = 0.0;
+        var sumR2 = 0.0;
+        for (var i = 0; i < count; i++)
+        {
+            var f = frontTravel[i] * invFront;
+            var r = rearTravel[i] * invRear;
+            if (!double.IsFinite(f) || !double.IsFinite(r))
+                continue;
+            sumF2 += f * f;
+            sumR2 += r * r;
+        }
+
+        return sumR2 > 0 ? Math.Sqrt(sumF2 / sumR2) : null;
     }
 
     // Marker grid in % of travel: 0.25 % is below one on-screen pixel at the cached render size

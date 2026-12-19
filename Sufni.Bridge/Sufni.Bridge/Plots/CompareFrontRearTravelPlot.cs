@@ -29,31 +29,20 @@ public class CompareFrontRearTravelPlot(Plot plot) : SufniPlot(plot)
         {
             if (!data.Front.Present || !data.Rear.Present) continue;
 
-            var count = Math.Min(data.Front.Travel.Length, data.Rear.Travel.Length);
-            if (count == 0) continue;
-
-            var rear = data.Rear.Travel
-                .Take(count)
-                .Select(v => v / data.Linkage.MaxRearTravel * 100.0)
-                .ToArray();
-            var front = data.Front.Travel
-                .Take(count)
-                .Select(v => v / data.Linkage.MaxFrontTravel * 100.0)
-                .ToArray();
-
-            var denominator = rear.Select(v => v * v).Sum();
-            if (denominator > 0)
+            var slope = FrontRearTravelScatterPlot.ComputeOriginRmaSlope(
+                data.Front.Travel, data.Linkage.MaxFrontTravel,
+                data.Rear.Travel, data.Linkage.MaxRearTravel);
+            if (slope.HasValue)
             {
-                var slope = rear.Zip(front, (x, y) => x * y).Sum() / denominator;
                 var trend = Plot.Add.Scatter(
                     new double[] { 0.0, 100.0 },
-                    new double[] { 0.0, 100.0 * slope });
+                    new double[] { 0.0, 100.0 * slope.Value });
                 trend.MarkerStyle.IsVisible = false;
                 trend.LineStyle.Color = color;
                 trend.LineStyle.Pattern = LinePattern.Solid;
                 trend.LineStyle.Width = 2;
 
-                slopeData.Add((color, name, slope));
+                slopeData.Add((color, name, slope.Value));
             }
         }
 

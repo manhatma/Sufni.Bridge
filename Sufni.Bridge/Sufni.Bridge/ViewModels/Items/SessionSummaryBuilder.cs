@@ -13,7 +13,7 @@ namespace Sufni.Bridge.ViewModels.Items;
 
 internal static class SessionSummaryBuilder
 {
-    private sealed record SuspensionSummaryStats(
+    internal sealed record SuspensionSummaryStats(
         double MaxTravel,
         double AvgTravel,
         double P95Travel,
@@ -157,7 +157,7 @@ internal static class SessionSummaryBuilder
         return x;
     }
 
-    private static SuspensionSummaryStats? BuildWheelStats(TelemetryData telemetryData, SuspensionType type)
+    internal static SuspensionSummaryStats? BuildWheelStats(TelemetryData telemetryData, SuspensionType type)
     {
         var suspension = type == SuspensionType.Front ? telemetryData.Front : telemetryData.Rear;
         if (!suspension.Present)
@@ -185,9 +185,11 @@ internal static class SessionSummaryBuilder
             telemetryData.CalculateSignalMetrics(type));
     }
 
-    private static SuspensionSummaryStats? BuildForkStats(TelemetryData telemetryData)
+    internal static SuspensionSummaryStats? BuildForkStats(
+        TelemetryData telemetryData, SuspensionSummaryStats? frontWheelStats)
     {
-        if (!telemetryData.Front.Present || !telemetryData.Linkage.MaxFrontStroke.HasValue || telemetryData.Linkage.MaxFrontStroke <= 0)
+        if (frontWheelStats is null || !telemetryData.Front.Present
+            || !telemetryData.Linkage.MaxFrontStroke.HasValue || telemetryData.Linkage.MaxFrontStroke <= 0)
         {
             return null;
         }
@@ -197,99 +199,23 @@ internal static class SessionSummaryBuilder
         if (frontCoeff < 1e-6) return null;
         var invCoeff = 1.0 / frontCoeff;
 
-        var wheelTravel = telemetryData.Front.Travel;
-        var wheelVelocity = telemetryData.Front.Velocity;
-        var forkTravel = new double[wheelTravel.Length];
-        var forkVelocity = new double[wheelVelocity.Length];
-
-        for (var i = 0; i < wheelTravel.Length; i++)
-        {
-            forkTravel[i] = Math.Min(wheelTravel[i] * invCoeff, maxForkStroke);
-        }
-
-        for (var i = 0; i < wheelVelocity.Length; i++)
-        {
-            forkVelocity[i] = wheelVelocity[i] * invCoeff;
-        }
-
-        var compSamples = telemetryData.Front.Strokes.Compressions.Sum(s => s.Stat.Count);
-        var rebSamples = telemetryData.Front.Strokes.Rebounds.Sum(s => s.Stat.Count);
-        var totalSamples = compSamples + rebSamples + telemetryData.Front.Strokes.Idlings.Sum(s => s.Stat.Count);
-
-        double travelSum = 0.0;
-        var travelCount = 0;
-        double travelMax = 0.0;
-        var travelValues = new List<double>(totalSamples);
-        double compressionSum = 0.0;
-        var compressionCount = 0;
-        double compressionMax = 0.0;
-        var compressionVels = new List<double>(compSamples);
-        double reboundSum = 0.0;
-        var reboundCount = 0;
-        double reboundMax = 0.0;
-        var reboundVels = new List<double>(rebSamples);
-
-        foreach (var stroke in telemetryData.Front.Strokes.Compressions.Concat(telemetryData.Front.Strokes.Rebounds).Concat(telemetryData.Front.Strokes.Idlings))
-        {
-            for (var i = stroke.Start; i <= stroke.End && i < forkTravel.Length; i++)
-            {
-                var t = forkTravel[i];
-                travelValues.Add(t);
-                travelSum += t;
-                travelCount++;
-                if (t > travelMax) travelMax = t;
-            }
-        }
-
-        foreach (var stroke in telemetryData.Front.Strokes.Compressions)
-        {
-            for (var i = stroke.Start; i <= stroke.End && i < forkVelocity.Length; i++)
-            {
-                var v = forkVelocity[i];
-                compressionSum += v;
-                compressionCount++;
-                compressionVels.Add(v);
-                if (v > compressionMax) compressionMax = v;
-            }
-        }
-
-        foreach (var stroke in telemetryData.Front.Strokes.Rebounds)
-        {
-            for (var i = stroke.Start; i <= stroke.End && i < forkVelocity.Length; i++)
-            {
-                var v = forkVelocity[i];
-                reboundSum += v;
-                reboundCount++;
-                reboundVels.Add(Math.Abs(v));
-                if (v < reboundMax) reboundMax = v;
-            }
-        }
-
-        var bottomouts = 0;
-        var threshold = maxForkStroke * 0.97;
-        for (var i = 0; i < forkTravel.Length; i++)
-        {
-            if (forkTravel[i] <= threshold) continue;
-            bottomouts++;
-            while (i < forkTravel.Length && forkTravel[i] > threshold) i++;
-        }
-
-        if (travelCount == 0) return null;
-
+        // Front wheel travel and velocity are a constant sin(HeadAngle) projection of fork
+        // travel and velocity, so scaling frontWheelStats directly avoids redundant array
+        // allocations/percentile sorts and guarantees identical bottom-out counts.
         return new SuspensionSummaryStats(
-            travelMax,
-            travelSum / travelCount,
-            travelValues.Count > 0 ? travelValues.Percentile(95) : 0.0,
-            bottomouts,
-            compressionCount > 0 ? compressionSum / compressionCount : 0.0,
-            compressionMax,
-            compressionVels.Count > 0 ? compressionVels.Percentile(95) : 0.0,
-            reboundCount > 0 ? reboundSum / reboundCount : 0.0,
-            reboundMax,
-            reboundVels.Count > 0 ? -reboundVels.Percentile(95) : 0.0);
+            Math.Min(frontWheelStats.MaxTravel * invCoeff, maxForkStroke),
+            Math.Min(frontWheelStats.AvgTravel * invCoeff, maxForkStroke),
+            Math.Min(frontWheelStats.P95Travel * invCoeff, maxForkStroke),
+            frontWheelStats.Bottomouts,
+            frontWheelStats.AvgCompression * invCoeff,
+            frontWheelStats.MaxCompression * invCoeff,
+            frontWheelStats.Comp95th * invCoeff,
+            frontWheelStats.AvgRebound * invCoeff,
+            frontWheelStats.MaxRebound * invCoeff,
+            frontWheelStats.Reb95th * invCoeff);
     }
 
-    private static SuspensionSummaryStats? BuildShockStats(TelemetryData telemetryData)
+    internal static SuspensionSummaryStats? BuildShockStats(TelemetryData telemetryData)
     {
         if (!telemetryData.Rear.Present || !telemetryData.Linkage.MaxRearStroke.HasValue || telemetryData.Linkage.MaxRearStroke <= 0)
         {
@@ -300,16 +226,22 @@ internal static class SessionSummaryBuilder
         var coeffs = telemetryData.Linkage.ShockWheelCoeffs;
         var rearTravel = telemetryData.Rear.Travel;
         var rearVelocity = telemetryData.Rear.Velocity;
-        var shockTravel = new double[rearTravel.Length];
-        var shockVelocity = new double[rearVelocity.Length];
 
-        Parallel.For(0, rearTravel.Length, i =>
+        // Reuse stored ShockTravel directly when present; fall back to Newton-Raphson inversion
+        // only for legacy PSST blobs that predate ShockTravel storage.
+        double[] shockTravel;
+        if (telemetryData.Rear.ShockTravel is { Length: > 0 } stored && stored.Length == rearTravel.Length)
         {
-            var s = SolveShockTravel(rearTravel[i], coeffs, maxShockStroke);
-            shockTravel[i] = s;
-            var derivative = EvaluateDerivative(coeffs, s);
-            shockVelocity[i] = Math.Abs(derivative) > 1e-6 ? rearVelocity[i] / derivative : 0.0;
-        });
+            shockTravel = stored;
+        }
+        else
+        {
+            shockTravel = new double[rearTravel.Length];
+            Parallel.For(0, rearTravel.Length, i =>
+            {
+                shockTravel[i] = SolveShockTravel(rearTravel[i], coeffs, maxShockStroke);
+            });
+        }
 
         var compSamples = telemetryData.Rear.Strokes.Compressions.Sum(s => s.Stat.Count);
         var rebSamples = telemetryData.Rear.Strokes.Rebounds.Sum(s => s.Stat.Count);
@@ -319,18 +251,14 @@ internal static class SessionSummaryBuilder
         var travelCount = 0;
         double travelMax = 0.0;
         var travelValues = new List<double>(totalSamples);
-        double compressionSum = 0.0;
-        var compressionCount = 0;
-        double compressionMax = 0.0;
-        var compressionVels = new List<double>(compSamples);
-        double reboundSum = 0.0;
-        var reboundCount = 0;
-        double reboundMax = 0.0;
-        var reboundVels = new List<double>(rebSamples);
 
-        foreach (var stroke in telemetryData.Rear.Strokes.Compressions.Concat(telemetryData.Rear.Strokes.Rebounds).Concat(telemetryData.Rear.Strokes.Idlings))
+        foreach (var stroke in telemetryData.Rear.Strokes.Compressions
+            .Concat(telemetryData.Rear.Strokes.Rebounds)
+            .Concat(telemetryData.Rear.Strokes.Idlings))
         {
-            for (var i = stroke.Start; i <= stroke.End && i < shockTravel.Length; i++)
+            if (stroke.End < stroke.Start || stroke.Start < 0) continue;
+            var end = Math.Min(stroke.End, shockTravel.Length - 1);
+            for (var i = stroke.Start; i <= end; i++)
             {
                 var t = shockTravel[i];
                 travelValues.Add(t);
@@ -343,56 +271,51 @@ internal static class SessionSummaryBuilder
             }
         }
 
-        foreach (var stroke in telemetryData.Rear.Strokes.Compressions)
-        {
-            for (var i = stroke.Start; i <= stroke.End && i < shockVelocity.Length; i++)
-            {
-                var v = shockVelocity[i];
-                compressionSum += v;
-                compressionCount++;
-                compressionVels.Add(v);
-                if (v > compressionMax)
-                {
-                    compressionMax = v;
-                }
-            }
-        }
-
-        foreach (var stroke in telemetryData.Rear.Strokes.Rebounds)
-        {
-            for (var i = stroke.Start; i <= stroke.End && i < shockVelocity.Length; i++)
-            {
-                var v = shockVelocity[i];
-                reboundSum += v;
-                reboundCount++;
-                reboundVels.Add(Math.Abs(v));
-                if (v < reboundMax)
-                {
-                    reboundMax = v;
-                }
-            }
-        }
-
-        var bottomouts = 0;
-        var threshold = maxShockStroke * 0.97;
-        for (var i = 0; i < shockTravel.Length; i++)
-        {
-            if (shockTravel[i] <= threshold)
-            {
-                continue;
-            }
-
-            bottomouts++;
-            while (i < shockTravel.Length && shockTravel[i] > threshold)
-            {
-                i++;
-            }
-        }
-
         if (travelCount == 0)
         {
             return null;
         }
+
+        double compressionSum = 0.0;
+        var compressionCount = 0;
+        double compressionMax = 0.0;
+        var compressionVels = new List<double>(compSamples);
+        double reboundSum = 0.0;
+        var reboundCount = 0;
+        double reboundMax = 0.0;
+        var reboundVels = new List<double>(rebSamples);
+
+        // Convert wheel velocity to shock velocity only on active stroke samples and classify
+        // by actual velocity sign so merged micro-strokes never contaminate compression/rebound.
+        var maxVelIdx = Math.Min(shockTravel.Length, rearVelocity.Length) - 1;
+        foreach (var stroke in telemetryData.Rear.Strokes.Compressions.Concat(telemetryData.Rear.Strokes.Rebounds))
+        {
+            if (stroke.End < stroke.Start || stroke.Start < 0) continue;
+            var end = Math.Min(stroke.End, maxVelIdx);
+            for (var i = stroke.Start; i <= end; i++)
+            {
+                var derivative = EvaluateDerivative(coeffs, shockTravel[i]);
+                var v = derivative > 1e-6 ? rearVelocity[i] / derivative : 0.0;
+                if (v > 0)
+                {
+                    compressionSum += v;
+                    compressionCount++;
+                    compressionVels.Add(v);
+                    if (v > compressionMax) compressionMax = v;
+                }
+                else if (v < 0)
+                {
+                    reboundSum += v;
+                    reboundCount++;
+                    reboundVels.Add(-v);
+                    if (v < reboundMax) reboundMax = v;
+                }
+            }
+        }
+
+        // Match Wheel bottom-out count (compression peaks crossing BottomoutThreshold) so
+        // Fork/Shock and Wheel summary tables never report contradictory bottom-out counts.
+        var bottomouts = telemetryData.Rear.Strokes.Compressions.Sum(s => s.Stat.Bottomouts);
 
         return new SuspensionSummaryStats(
             travelMax,
@@ -439,15 +362,14 @@ internal static class SessionSummaryBuilder
             : duration.ToString(@"m\:ss");
 
         // Run the independent (read-only) computations in parallel
-        var forkStatsTask = Task.Run(() => BuildForkStats(telemetryData));
         var frontWheelStatsTask = Task.Run(() => BuildWheelStats(telemetryData, SuspensionType.Front));
         var shockStatsTask = Task.Run(() => BuildShockStats(telemetryData));
         var rearWheelStatsTask = Task.Run(() => BuildWheelStats(telemetryData, SuspensionType.Rear));
-        await Task.WhenAll(forkStatsTask, frontWheelStatsTask, shockStatsTask, rearWheelStatsTask, frontBandsTask, rearBandsTask);
+        await Task.WhenAll(frontWheelStatsTask, shockStatsTask, rearWheelStatsTask, frontBandsTask, rearBandsTask);
 
-        var forkStats = forkStatsTask.Result;
-        var shockStats = shockStatsTask.Result;
         var frontWheelStats = frontWheelStatsTask.Result;
+        var forkStats = BuildForkStats(telemetryData, frontWheelStats);
+        var shockStats = shockStatsTask.Result;
         var rearWheelStats = rearWheelStatsTask.Result;
         var frontBands = frontBandsTask.Result;
         var rearBands = rearBandsTask.Result;
