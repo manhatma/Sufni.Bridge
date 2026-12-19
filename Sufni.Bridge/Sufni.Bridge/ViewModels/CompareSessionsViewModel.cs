@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Svg.Skia;
@@ -341,27 +342,51 @@ public partial class CompareSessionsViewModel : ViewModelBase
         var bounds = SessionViewModel.LastKnownBounds;
         var (width, height) = ((int)bounds.Width, (int)(bounds.Height / 2.0));
 
-        // Load TelemetryData for all sessions
+        // Load TelemetryData for all sessions (off UI thread for MessagePack + optional crop)
+        var loadedSessions = new List<SessionViewModel>();
         var sessionData = new List<(TelemetryData data, Color color, LinePattern pattern, string name)>();
         var sessionDisciplines = new List<Discipline?>();
         var cachedBalanceMetrics = new List<BalanceMetrics?>();
         for (var i = 0; i < Sessions.Count; i++)
         {
-            var telemetry = await databaseService.GetSessionPsstAsync(Sessions[i].Id);
+            var sessionVm = Sessions[i];
+            var sessionModel = sessionVm.SessionModel;
+            var telemetry = await Task.Run(() => databaseService.GetSessionPsstAsync(sessionVm.Id));
             if (telemetry is null)
             {
-                ErrorMessages.Add($"Session '{Sessions[i].Name}' has no processed data.");
+                ErrorMessages.Add($"Session '{sessionVm.Name}' has no processed data.");
                 continue;
             }
 
-            sessionData.Add((telemetry, SessionColors[i], SessionPatterns[i], Sessions[i].Name ?? $"Session {i + 1}"));
-            sessionDisciplines.Add(await Sessions[i].GetSessionDisciplineAsync());
+            if (sessionModel.CropStartSample is { } cropStart && sessionModel.CropEndSample is { } cropEnd)
+            {
+                telemetry = await Task.Run(() => telemetry.CreateCroppedCopy(cropStart, cropEnd));
+            }
+
+            // Refresh Wheelbase from the live linkage row when missing from the blob snapshot.
+            if (telemetry.Linkage is { } lk && lk.Wheelbase is null or 0 && sessionModel.Setup.HasValue)
+            {
+                var setup = await databaseService.GetSetupAsync(sessionModel.Setup.Value);
+                if (setup is not null)
+                {
+                    var liveLinkage = await databaseService.GetLinkageAsync(setup.LinkageId);
+                    if (liveLinkage?.Wheelbase is > 0) lk.Wheelbase = liveLinkage.Wheelbase;
+                }
+            }
+
+            loadedSessions.Add(sessionVm);
+            sessionData.Add((telemetry, SessionColors[i], SessionPatterns[i], sessionVm.Name ?? $"Session {i + 1}"));
+            sessionDisciplines.Add(await sessionVm.GetSessionDisciplineAsync());
 
             BalanceMetrics? metrics = null;
-            var cacheMeta = await databaseService.GetSessionCacheMetaAsync(Sessions[i].Id);
-            // A stale cache can silently lack fields added after it was written, so gate the
-            // whole payload by version rather than checking individual deserialized fields.
-            if (cacheMeta is { PlotVersion: SessionViewModel.CurrentPlotVersion, BalanceMetricsJson: not null })
+            var cacheMeta = await databaseService.GetSessionCacheMetaAsync(sessionVm.Id);
+            var geometrySignature = await sessionVm.GetSessionGeometrySignatureAsync();
+            // A stale cache can silently lack fields or reflect different crop/geometry bounds,
+            // so gate the cached payload on version, crop bounds and geometry signature.
+            if (cacheMeta is { PlotVersion: SessionViewModel.CurrentPlotVersion, BalanceMetricsJson: not null } &&
+                cacheMeta.CropStartSample == sessionModel.CropStartSample &&
+                cacheMeta.CropEndSample == sessionModel.CropEndSample &&
+                (geometrySignature is null || cacheMeta.GeometrySignature == geometrySignature))
             {
                 try
                 {
@@ -382,14 +407,43 @@ public partial class CompareSessionsViewModel : ViewModelBase
             return;
         }
 
-        // Generate plots in parallel
+        // Throttle concurrent plot tasks to limit peak memory on iOS (mirrors SessionViewModel).
+        using var plotSemaphore = new SemaphoreSlim(3, 3);
+        Task Throttled(Action work) => Task.Run(async () =>
+        {
+            await plotSemaphore.WaitAsync();
+            try { work(); }
+            finally { plotSemaphore.Release(); }
+        });
+
         var tasks = new List<Task>();
         var disciplinesByData = sessionData
             .Select((session, index) => (Data: session.data, Discipline: sessionDisciplines[index]))
             .ToDictionary(item => item.Data, item => item.Discipline);
 
+        // Summary tables appear at the top of the compare view — compute them first.
+        tasks.Add(Throttled(() =>
+        {
+            var frontStatsList = sessionData.Select(s => BuildSessionStats(s.data, SuspensionType.Front)).ToList();
+            var rearStatsList = sessionData.Select(s => BuildSessionStats(s.data, SuspensionType.Rear)).ToList();
+            var balanceMetrics = sessionData.Select((session, index) =>
+                cachedBalanceMetrics[index] ?? session.data.CalculateBalanceMetrics(sessionDisciplines[index])).ToList();
+
+            var telemetry = sessionData.Select(s => s.data).ToList();
+            var frontRows = BuildSummaryRows(frontStatsList, loadedSessions, telemetry, SuspensionType.Front);
+            var rearRows = BuildSummaryRows(rearStatsList, loadedSessions, telemetry, SuspensionType.Rear);
+            var balanceRows = BuildBalanceRows(balanceMetrics, telemetry);
+
+            Dispatcher.UIThread.Post(() =>
+            {
+                foreach (var row in frontRows) FrontWheelRows.Add(row);
+                foreach (var row in rearRows) RearWheelRows.Add(row);
+                foreach (var row in balanceRows) BalanceRows.Add(row);
+            });
+        }));
+
         // 1. Front Travel Histogram
-        tasks.Add(Task.Run(() =>
+        tasks.Add(Throttled(() =>
         {
             var p = new CompareTravelHistogramPlot(new Plot(), SuspensionType.Front);
             p.LoadMultipleSessions(sessionData);
@@ -400,7 +454,7 @@ public partial class CompareSessionsViewModel : ViewModelBase
         }));
 
         // 2. Rear Travel Histogram
-        tasks.Add(Task.Run(() =>
+        tasks.Add(Throttled(() =>
         {
             var p = new CompareTravelHistogramPlot(new Plot(), SuspensionType.Rear);
             p.LoadMultipleSessions(sessionData);
@@ -411,7 +465,7 @@ public partial class CompareSessionsViewModel : ViewModelBase
         }));
 
         // 3. Front vs Rear Travel
-        tasks.Add(Task.Run(() =>
+        tasks.Add(Throttled(() =>
         {
             var p = new CompareFrontRearTravelPlot(new Plot());
             p.LoadMultipleSessions(sessionData);
@@ -422,7 +476,7 @@ public partial class CompareSessionsViewModel : ViewModelBase
         }));
 
         // 4. Cumulative Travel
-        tasks.Add(Task.Run(() =>
+        tasks.Add(Throttled(() =>
         {
             var p = new CompareCumulativeTravelPlot(new Plot());
             p.LoadMultipleSessions(sessionData);
@@ -433,7 +487,7 @@ public partial class CompareSessionsViewModel : ViewModelBase
         }));
 
         // 5. Balance
-        tasks.Add(Task.Run(() =>
+        tasks.Add(Throttled(() =>
         {
             var p = new CompareBalancePlot(new Plot());
             p.LoadMultipleSessions(sessionData);
@@ -444,7 +498,7 @@ public partial class CompareSessionsViewModel : ViewModelBase
         }));
 
         // 5. Rebound Balance
-        tasks.Add(Task.Run(() =>
+        tasks.Add(Throttled(() =>
         {
             var p = new CompareBalanceTypePlot(new Plot(), BalanceType.Rebound);
             p.LoadMultipleSessions(sessionData);
@@ -455,7 +509,7 @@ public partial class CompareSessionsViewModel : ViewModelBase
         }));
 
         // 6. Compression Balance
-        tasks.Add(Task.Run(() =>
+        tasks.Add(Throttled(() =>
         {
             var p = new CompareBalanceTypePlot(new Plot(), BalanceType.Compression);
             p.LoadMultipleSessions(sessionData);
@@ -466,7 +520,7 @@ public partial class CompareSessionsViewModel : ViewModelBase
         }));
 
         // 7. Front Velocity Histogram (±2 m/s)
-        tasks.Add(Task.Run(() =>
+        tasks.Add(Throttled(() =>
         {
             var p = new CompareVelocityHistogramPlot(new Plot(), SuspensionType.Front);
             p.LoadMultipleSessions(sessionData);
@@ -477,7 +531,7 @@ public partial class CompareSessionsViewModel : ViewModelBase
         }));
 
         // 8. Rear Velocity Histogram (±2 m/s)
-        tasks.Add(Task.Run(() =>
+        tasks.Add(Throttled(() =>
         {
             var p = new CompareVelocityHistogramPlot(new Plot(), SuspensionType.Rear);
             p.LoadMultipleSessions(sessionData);
@@ -488,7 +542,7 @@ public partial class CompareSessionsViewModel : ViewModelBase
         }));
 
         // 9. Front Low-Speed Velocity
-        tasks.Add(Task.Run(() =>
+        tasks.Add(Throttled(() =>
         {
             var p = new CompareLowSpeedVelocityPlot(new Plot(), SuspensionType.Front);
             p.LoadMultipleSessions(sessionData);
@@ -499,7 +553,7 @@ public partial class CompareSessionsViewModel : ViewModelBase
         }));
 
         // 6. Rear Low-Speed Velocity
-        tasks.Add(Task.Run(() =>
+        tasks.Add(Throttled(() =>
         {
             var p = new CompareLowSpeedVelocityPlot(new Plot(), SuspensionType.Rear);
             p.LoadMultipleSessions(sessionData);
@@ -510,7 +564,7 @@ public partial class CompareSessionsViewModel : ViewModelBase
         }));
 
         // Rear Damper Velocity Histogram (damper domain, mm/s, rear-only)
-        tasks.Add(Task.Run(() =>
+        tasks.Add(Throttled(() =>
         {
             var p = new CompareDamperVelocityHistogramPlot(new Plot());
             p.LoadMultipleSessions(sessionData);
@@ -521,7 +575,7 @@ public partial class CompareSessionsViewModel : ViewModelBase
         }));
 
         // 7. Front velocity spectrum (1–10 Hz, with body-resonance peak markers)
-        tasks.Add(Task.Run(() =>
+        tasks.Add(Throttled(() =>
         {
             var p = new CompareSpectrumPlot(new Plot(), SuspensionType.Front,
                 minHz: 1.0, maxHz: 10.0,
@@ -536,7 +590,7 @@ public partial class CompareSessionsViewModel : ViewModelBase
         }));
 
         // 8. Rear velocity spectrum (1–10 Hz)
-        tasks.Add(Task.Run(() =>
+        tasks.Add(Throttled(() =>
         {
             var p = new CompareSpectrumPlot(new Plot(), SuspensionType.Rear,
                 minHz: 1.0, maxHz: 10.0,
@@ -551,7 +605,7 @@ public partial class CompareSessionsViewModel : ViewModelBase
         }));
 
         // 9. Front travel spectrum (1–10 Hz)
-        tasks.Add(Task.Run(() =>
+        tasks.Add(Throttled(() =>
         {
             var p = new CompareSpectrumPlot(new Plot(), SuspensionType.Front,
                 minHz: 1.0, maxHz: 10.0,
@@ -565,7 +619,7 @@ public partial class CompareSessionsViewModel : ViewModelBase
         }));
 
         // 10. Rear travel spectrum (1–10 Hz)
-        tasks.Add(Task.Run(() =>
+        tasks.Add(Throttled(() =>
         {
             var p = new CompareSpectrumPlot(new Plot(), SuspensionType.Rear,
                 minHz: 1.0, maxHz: 10.0,
@@ -579,7 +633,7 @@ public partial class CompareSessionsViewModel : ViewModelBase
         }));
 
         // 11. Front travel spectrum (10–100 Hz, no peak markers)
-        tasks.Add(Task.Run(() =>
+        tasks.Add(Throttled(() =>
         {
             var p = new CompareSpectrumPlot(new Plot(), SuspensionType.Front,
                 minHz: 10.0, maxHz: 100.0,
@@ -595,7 +649,7 @@ public partial class CompareSessionsViewModel : ViewModelBase
         }));
 
         // 12. Rear travel spectrum (10–100 Hz)
-        tasks.Add(Task.Run(() =>
+        tasks.Add(Throttled(() =>
         {
             var p = new CompareSpectrumPlot(new Plot(), SuspensionType.Rear,
                 minHz: 10.0, maxHz: 100.0,
@@ -611,7 +665,7 @@ public partial class CompareSessionsViewModel : ViewModelBase
         }));
 
         // Front Position vs Velocity (phase portrait)
-        tasks.Add(Task.Run(() =>
+        tasks.Add(Throttled(() =>
         {
             var p = new ComparePositionVelocityPlot(new Plot(), SuspensionType.Front);
             p.LoadMultipleSessions(sessionData);
@@ -622,7 +676,7 @@ public partial class CompareSessionsViewModel : ViewModelBase
         }));
 
         // Rear Position vs Velocity (phase portrait)
-        tasks.Add(Task.Run(() =>
+        tasks.Add(Throttled(() =>
         {
             var p = new ComparePositionVelocityPlot(new Plot(), SuspensionType.Rear);
             p.LoadMultipleSessions(sessionData);
@@ -630,27 +684,6 @@ public partial class CompareSessionsViewModel : ViewModelBase
             _rearPositionVelocityXml = svg;
             var src = SvgToSource(svg);
             Dispatcher.UIThread.Post(() => RearPositionVelocitySvg = SourceToImage(src));
-        }));
-
-        // Summary Tables
-        tasks.Add(Task.Run(() =>
-        {
-            var frontStatsList = sessionData.Select(s => BuildSessionStats(s.data, SuspensionType.Front)).ToList();
-            var rearStatsList = sessionData.Select(s => BuildSessionStats(s.data, SuspensionType.Rear)).ToList();
-            var balanceMetrics = sessionData.Select((session, index) =>
-                cachedBalanceMetrics[index] ?? session.data.CalculateBalanceMetrics(sessionDisciplines[index])).ToList();
-
-            var telemetry = sessionData.Select(s => s.data).ToList();
-            var frontRows = BuildSummaryRows(frontStatsList, Sessions, telemetry, SuspensionType.Front);
-            var rearRows = BuildSummaryRows(rearStatsList, Sessions, telemetry, SuspensionType.Rear);
-            var balanceRows = BuildBalanceRows(balanceMetrics, telemetry);
-
-            Dispatcher.UIThread.Post(() =>
-            {
-                foreach (var row in frontRows) FrontWheelRows.Add(row);
-                foreach (var row in rearRows) RearWheelRows.Add(row);
-                foreach (var row in balanceRows) BalanceRows.Add(row);
-            });
         }));
 
         await Task.WhenAll(tasks);
