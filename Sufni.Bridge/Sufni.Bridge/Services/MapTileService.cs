@@ -75,18 +75,40 @@ public sealed class MapTileService : IMapTileService, IDisposable
         var any = false;
         try
         {
+            var coords = new List<(int x, int y)>(cols * rows);
             for (var y = y0; y <= y1; y++)
-            {
                 for (var x = x0; x <= x1; x++)
+                    coords.Add((x, y));
+
+            using var throttle = new SemaphoreSlim(6, 6);
+            var fetchTasks = new Task<(int x, int y, byte[]? bytes)>[coords.Count];
+            for (var i = 0; i < coords.Count; i++)
+            {
+                var (tx, ty) = coords[i];
+                fetchTasks[i] = Task.Run(async () =>
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var bytes = await LoadTileAsync(z, x, y, cancellationToken).ConfigureAwait(false);
-                    if (bytes is null) continue;
-                    using var tile = SKBitmap.Decode(bytes);
-                    if (tile is null) continue;
-                    canvas.DrawBitmap(tile, (x - x0) * TileSize, (y - y0) * TileSize);
-                    any = true;
-                }
+                    await throttle.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    try
+                    {
+                        var bytes = await LoadTileAsync(z, tx, ty, cancellationToken).ConfigureAwait(false);
+                        return (tx, ty, bytes);
+                    }
+                    finally
+                    {
+                        throttle.Release();
+                    }
+                }, cancellationToken);
+            }
+
+            var fetched = await Task.WhenAll(fetchTasks).ConfigureAwait(false);
+            foreach (var (x, y, bytes) in fetched)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (bytes is null) continue;
+                using var tile = SKBitmap.Decode(bytes);
+                if (tile is null) continue;
+                canvas.DrawBitmap(tile, (x - x0) * TileSize, (y - y0) * TileSize);
+                any = true;
             }
         }
         catch (OperationCanceledException)

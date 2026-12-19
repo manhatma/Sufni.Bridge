@@ -1,7 +1,9 @@
 using System;
 using System.Globalization;
 using System.IO;
+using Avalonia;
 using Avalonia.Media.Imaging;
+using Avalonia.Platform;
 using SkiaSharp;
 using Sufni.Bridge.Models;
 
@@ -155,6 +157,21 @@ public static class TrackMapRenderer
         var textWidth = textPaint.MeasureText(Attribution);
         // The credit sits at the bottom edge; the Misc page control bar keeps enough distance there.
         canvas.DrawText(Attribution, width - 6 - textWidth, height - 6, textPaint);
+
+        // Copy raw BGRA8888 pixels directly into Avalonia's immutable Bitmap, skipping the
+        // expensive PNG encode + immediate PNG decode roundtrip on every map redraw.
+        canvas.Flush();
+        using var pixmap = surface.PeekPixels();
+        if (pixmap is not null)
+        {
+            return new Bitmap(
+                PixelFormat.Bgra8888,
+                AlphaFormat.Premul,
+                pixmap.GetPixels(),
+                new PixelSize(width, height),
+                new Vector(96, 96),
+                pixmap.RowBytes);
+        }
 
         using var image = surface.Snapshot();
         using var data = image.Encode(SKEncodedImageFormat.Png, 100);

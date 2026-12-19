@@ -134,6 +134,7 @@ public static class TrackOverlaySampler
         var max = double.NegativeInfinity;
 
         double[]? pitch = metric == TrackOverlayMetric.Pitch ? data?.CalculatePitchDegrees() : null;
+        double[]? scratch = null;
 
         for (var s = 0; s < track.Segments.Count; s++)
         {
@@ -142,7 +143,7 @@ public static class TrackOverlaySampler
             var values = new double[n];
             for (var i = 0; i < n; i++)
             {
-                var v = SamplePair(segment, i, data, metric, pitch, aggregate);
+                var v = SamplePair(segment, i, data, metric, pitch, aggregate, ref scratch);
                 values[i] = v;
                 if (!double.IsFinite(v)) continue;
                 if (v < min) min = v;
@@ -227,7 +228,8 @@ public static class TrackOverlaySampler
         TelemetryData? data,
         TrackOverlayMetric metric,
         double[]? pitch,
-        TrackOverlayAggregate aggregate)
+        TrackOverlayAggregate aggregate,
+        ref double[]? scratch)
     {
         if (metric == TrackOverlayMetric.GpsSpeed)
             return GpsSpeedKmh(segment, i);
@@ -243,11 +245,11 @@ public static class TrackOverlaySampler
 
         return metric switch
         {
-            TrackOverlayMetric.FrontTravel => TravelPercent(data.Front.Travel, i0, i1, data.Linkage.MaxFrontTravel, aggregate),
-            TrackOverlayMetric.RearTravel => TravelPercent(data.Rear.Travel, i0, i1, data.Linkage.MaxRearTravel, aggregate),
-            TrackOverlayMetric.FrontCompression => CompressionValue(data.Front.Velocity, i0, i1, aggregate),
-            TrackOverlayMetric.RearCompression => CompressionValue(data.Rear.Velocity, i0, i1, aggregate),
-            TrackOverlayMetric.Impact => MaxImpact(data, i0, i1, aggregate),
+            TrackOverlayMetric.FrontTravel => TravelPercent(data.Front.Travel, i0, i1, data.Linkage.MaxFrontTravel, aggregate, ref scratch),
+            TrackOverlayMetric.RearTravel => TravelPercent(data.Rear.Travel, i0, i1, data.Linkage.MaxRearTravel, aggregate, ref scratch),
+            TrackOverlayMetric.FrontCompression => CompressionValue(data.Front.Velocity, i0, i1, aggregate, ref scratch),
+            TrackOverlayMetric.RearCompression => CompressionValue(data.Rear.Velocity, i0, i1, aggregate, ref scratch),
+            TrackOverlayMetric.Impact => MaxImpact(data, i0, i1, aggregate, ref scratch),
             TrackOverlayMetric.Pitch => MeanPitch(pitch, i0, i1),
             _ => double.NaN
         };
@@ -291,47 +293,86 @@ public static class TrackOverlaySampler
     // one-second edge; Avg and P95 summarise the positive samples when a peak alone is too noisy.
     // A range that only rebounds is a real 0, not missing data; NaN is reserved for a range with
     // no usable samples at all.
-    private static double CompressionValue(double[]? values, int i0, int i1, TrackOverlayAggregate aggregate)
+    private static double[] EnsureScratch(ref double[]? scratch, int needed)
+    {
+        if (scratch is null || scratch.Length < needed)
+            scratch = new double[needed];
+        return scratch;
+    }
+
+    private static double CompressionValue(
+        double[]? values, int i0, int i1, TrackOverlayAggregate aggregate, ref double[]? scratch)
     {
         if (values is null || values.Length == 0)
             return double.NaN;
         i0 = Math.Clamp(i0, 0, values.Length - 1);
         i1 = Math.Clamp(i1, i0 + 1, values.Length);
 
-        var buffer = new double[i1 - i0];
-        var count = 0;
-        var seen = false;
+        if (aggregate == TrackOverlayAggregate.P95)
+        {
+            var buffer = EnsureScratch(ref scratch, i1 - i0);
+            var count = 0;
+            var seen = false;
+            for (var i = i0; i < i1; i++)
+            {
+                var v = values[i];
+                if (!double.IsFinite(v)) continue;
+                seen = true;
+                if (v > 0)
+                    buffer[count++] = v;
+            }
+
+            if (!seen) return double.NaN;
+            return count == 0 ? 0.0 : Percentile(buffer, count, 0.95);
+        }
+
+        if (aggregate == TrackOverlayAggregate.Avg)
+        {
+            double sum = 0;
+            var count = 0;
+            var seen = false;
+            for (var i = i0; i < i1; i++)
+            {
+                var v = values[i];
+                if (!double.IsFinite(v)) continue;
+                seen = true;
+                if (v > 0)
+                {
+                    sum += v;
+                    count++;
+                }
+            }
+
+            if (!seen) return double.NaN;
+            return count == 0 ? 0.0 : sum / count;
+        }
+
+        var peak = 0.0;
+        var seenMax = false;
         for (var i = i0; i < i1; i++)
         {
             var v = values[i];
             if (!double.IsFinite(v)) continue;
-            seen = true;
-            if (v > 0)
-                buffer[count++] = v;
+            seenMax = true;
+            if (v > peak)
+                peak = v;
         }
 
-        if (!seen) return double.NaN;
-        if (count == 0) return 0.0;
-
-        return aggregate switch
-        {
-            TrackOverlayAggregate.Avg => Mean(buffer, count),
-            TrackOverlayAggregate.P95 => Percentile(buffer, count, 0.95),
-            _ => MaxOf(buffer, count)
-        };
+        return seenMax ? peak : double.NaN;
     }
 
-    private static double MaxImpact(TelemetryData data, int i0, int i1, TrackOverlayAggregate aggregate)
+    private static double MaxImpact(
+        TelemetryData data, int i0, int i1, TrackOverlayAggregate aggregate, ref double[]? scratch)
     {
-        var front = CompressionValue(data.Front.Velocity, i0, i1, aggregate);
-        var rear = CompressionValue(data.Rear.Velocity, i0, i1, aggregate);
+        var front = CompressionValue(data.Front.Velocity, i0, i1, aggregate, ref scratch);
+        var rear = CompressionValue(data.Rear.Velocity, i0, i1, aggregate, ref scratch);
         if (!double.IsFinite(front)) return rear;
         if (!double.IsFinite(rear)) return front;
         return Math.Max(front, rear);
     }
 
     private static double TravelPercent(
-        double[]? values, int i0, int i1, double maxTravel, TrackOverlayAggregate aggregate)
+        double[]? values, int i0, int i1, double maxTravel, TrackOverlayAggregate aggregate, ref double[]? scratch)
     {
         if (maxTravel <= 0) return double.NaN;
         if (values is null || values.Length == 0)
@@ -339,43 +380,52 @@ public static class TrackOverlaySampler
         i0 = Math.Clamp(i0, 0, values.Length - 1);
         i1 = Math.Clamp(i1, i0 + 1, values.Length);
 
-        var buffer = new double[i1 - i0];
-        var count = 0;
-        for (var i = i0; i < i1; i++)
+        double magnitude;
+        if (aggregate == TrackOverlayAggregate.P95)
         {
-            var v = values[i];
-            if (!double.IsFinite(v)) continue;
-            buffer[count++] = Math.Abs(v);
+            var buffer = EnsureScratch(ref scratch, i1 - i0);
+            var count = 0;
+            for (var i = i0; i < i1; i++)
+            {
+                var v = values[i];
+                if (!double.IsFinite(v)) continue;
+                buffer[count++] = Math.Abs(v);
+            }
+
+            if (count == 0) return double.NaN;
+            magnitude = Percentile(buffer, count, 0.95);
+        }
+        else if (aggregate == TrackOverlayAggregate.Avg)
+        {
+            double sum = 0;
+            var count = 0;
+            for (var i = i0; i < i1; i++)
+            {
+                var v = values[i];
+                if (!double.IsFinite(v)) continue;
+                sum += Math.Abs(v);
+                count++;
+            }
+
+            if (count == 0) return double.NaN;
+            magnitude = sum / count;
+        }
+        else
+        {
+            var peak = -1.0;
+            for (var i = i0; i < i1; i++)
+            {
+                var v = values[i];
+                if (!double.IsFinite(v)) continue;
+                var abs = Math.Abs(v);
+                if (abs > peak) peak = abs;
+            }
+
+            if (peak < 0) return double.NaN;
+            magnitude = peak;
         }
 
-        if (count == 0) return double.NaN;
-
-        var magnitude = aggregate switch
-        {
-            TrackOverlayAggregate.Avg => Mean(buffer, count),
-            TrackOverlayAggregate.P95 => Percentile(buffer, count, 0.95),
-            _ => MaxOf(buffer, count)
-        };
         return magnitude / maxTravel * 100.0;
-    }
-
-    private static double Mean(double[] buffer, int count)
-    {
-        double sum = 0;
-        for (var i = 0; i < count; i++)
-            sum += buffer[i];
-        return sum / count;
-    }
-
-    private static double MaxOf(double[] buffer, int count)
-    {
-        var peak = buffer[0];
-        for (var i = 1; i < count; i++)
-        {
-            if (buffer[i] > peak) peak = buffer[i];
-        }
-
-        return peak;
     }
 
     // Linear interpolation between the two surrounding ranks after an in-place sort of buffer[0..count).
