@@ -24,10 +24,16 @@ public static class TrackTimeOffsetEstimator
         var ele = points.Ele;
         var maxGapMs = (long)(MaxPointGapSeconds * 1000.0);
         var candidates = new List<long>();
+        var seenIntervals = new HashSet<(long StartUnixMs, long DurationMs)>();
 
         foreach (var interval in sessionIntervals)
         {
             if (interval.DurationMs <= 0)
+                continue;
+
+            // Deduplicate identical runs (e.g. when both a combined session and its leaf sessions
+            // are attached to the same track) so one physical run cannot be double-counted.
+            if (!seenIntervals.Add((interval.StartUnixMs, interval.DurationMs)))
                 continue;
 
             var startMs = interval.StartUnixMs;
@@ -71,8 +77,11 @@ public static class TrackTimeOffsetEstimator
                 clustered.Add(lag);
         }
 
-        if (clustered.Count == 0)
-            clustered = candidates;
+        // Require at least 2 distinct runs to agree within MaxSpreadMs (e.g. a 2-of-3 consensus
+        // when one run aligns to a steeper neighboring lap), instead of falling back to an
+        // unclustered spread or a single uncorroborated candidate.
+        if (clustered.Count < 2)
+            return null;
 
         median = Median(clustered);
         return (long)Math.Round(median / 1000.0) * 1000;

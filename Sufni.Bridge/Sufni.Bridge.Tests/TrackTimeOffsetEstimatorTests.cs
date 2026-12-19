@@ -46,6 +46,61 @@ public class TrackTimeOffsetEstimatorTests
         Assert.Null(estimated);
     }
 
+    [Fact]
+    public void Estimate_DuplicateIntervals_DoNotBypassMinimumSessionCount()
+    {
+        // Two distinct runs each passed twice (as when both leaf sessions and a combined session
+        // containing them are attached to the same track) must not count as 4 runs.
+        var points = BuildPoints(flat: false);
+        var twoRuns = SessionsForDescents(DescentStartSeconds.Take(2).ToArray());
+        var duplicated = new[] { twoRuns[0], twoRuns[1], twoRuns[0], twoRuns[1] };
+
+        var estimated = TrackTimeOffsetEstimator.Estimate(points, duplicated);
+
+        Assert.Null(estimated);
+    }
+
+    [Fact]
+    public void Estimate_WildlyDisagreeingCandidates_ReturnsNull()
+    {
+        // Three well-separated descents (> 2 * SearchRangeMs apart so each session only sees its
+        // own descent) whose best lags are completely incompatible (-90 s, 0 s, +90 s).
+        const int totalSec = 1300;
+        var timeMs = new long[totalSec + 1];
+        var lat = new double[totalSec + 1];
+        var lon = new double[totalSec + 1];
+        var ele = new double[totalSec + 1];
+        for (var i = 0; i <= totalSec; i++)
+        {
+            timeMs[i] = BaseMs + i * 1000L;
+            lat[i] = 47.0;
+            lon[i] = 11.0;
+            ele[i] = 500.0;
+        }
+
+        int[] starts = [200, 600, 1000];
+        foreach (var s in starts)
+        {
+            for (var i = 0; i <= DescentDurationSeconds; i++)
+                ele[s + i] = 500.0 - 60.0 * (i / (double)DescentDurationSeconds);
+            for (var i = 1; i <= 60; i++)
+                ele[s + DescentDurationSeconds + i] = 440.0 + 60.0 * (i / 60.0);
+        }
+
+        var points = new TrackPoints { TimeMs = timeMs, Lat = lat, Lon = lon, Ele = ele };
+        long[] incompatibleOffsets = [-90_000, 0, 90_000];
+        var intervals = new WallClockSlice[3];
+        for (var i = 0; i < 3; i++)
+        {
+            var sstStartMs = BaseMs + starts[i] * 1000L - incompatibleOffsets[i];
+            intervals[i] = new WallClockSlice(sstStartMs, DescentDurationSeconds * 1000L, 0);
+        }
+
+        var estimated = TrackTimeOffsetEstimator.Estimate(points, intervals);
+
+        Assert.Null(estimated);
+    }
+
     // A realistic day profile: climb to the top, descend, climb again. The three descents drop by
     // different amounts, so the best lag per session is unique — repeated identical descents would
     // score the same at several lags and say nothing about the real offset.

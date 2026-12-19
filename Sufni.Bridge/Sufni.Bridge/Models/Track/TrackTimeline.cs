@@ -7,6 +7,12 @@ namespace Sufni.Bridge.Models;
 public static class TrackTimeline
 {
     /// <summary>
+    /// Duration of the synthetic linear transition ramp inserted between consecutive source
+    /// sessions by <see cref="Telemetry.TelemetryData.CombineSessions"/> (<c>sampleRate / 2</c> samples).
+    /// </summary>
+    public const double CombinedTransitionSeconds = 0.5;
+
+    /// <summary>
     /// Expands a session into the wall-clock windows its samples actually came from, recursing
     /// through combined sessions until it reaches recordings. A combined session may itself hold
     /// combined sessions, and its own timestamp plus duration then describe one contiguous block
@@ -57,19 +63,29 @@ public static class TrackTimeline
 
         var slices = new List<WallClockSlice>();
         var offset = sessionStartSeconds;
-        foreach (var sourceId in sourceIds)
+        for (var i = 0; i < sourceIds.Count; i++)
         {
+            if (i > 0)
+                offset += CombinedTransitionSeconds;
+
+            var sourceId = sourceIds[i];
             var nested = await FlattenAsync(sourceId, getSources, byId, combinedIds, offset, sampleRateFor);
             slices.AddRange(nested);
 
-            // Advance by what the nested slices actually cover, so a cropped leaf shifts everything
-            // after it by the trimmed amount — the same way the combined sample stream does.
-            var covered = 0.0;
+            // Advance past the full stream span covered by this child (including any internal
+            // transition ramps inside a nested combined session), matching CombineSessions.
+            var childEnd = offset;
             foreach (var slice in nested)
-                covered += slice.DurationMs / 1000.0;
-            if (covered <= 0 && byId.TryGetValue(sourceId, out var source))
-                covered = source.DurationSeconds ?? 0;
-            offset += covered;
+            {
+                var end = slice.SessionStartSeconds + slice.DurationMs / 1000.0;
+                if (end > childEnd)
+                    childEnd = end;
+            }
+
+            if (childEnd > offset)
+                offset = childEnd;
+            else if (byId.TryGetValue(sourceId, out var source))
+                offset += source.DurationSeconds ?? 0;
         }
 
         return slices;

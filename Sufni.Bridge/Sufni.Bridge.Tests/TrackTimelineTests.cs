@@ -75,12 +75,16 @@ public class TrackTimelineTests
         Assert.Equal(1787845797_000, slices[2].StartUnixMs);
         Assert.Equal(1787849571_000, slices[5].StartUnixMs);
 
-        // Session-time offsets run without gaps: each leaf starts where the previous one ended.
+        // Session-time offsets include the 0.5 s transition ramp inserted by CombineSessions
+        // between every consecutive pair of children at each combine level (so every adjacent leaf
+        // pair in this tree is separated by exactly one 0.5 s ramp).
         var expectedOffset = 0.0;
-        foreach (var slice in slices)
+        for (var i = 0; i < slices.Count; i++)
         {
-            Assert.Equal(expectedOffset, slice.SessionStartSeconds, 3);
-            expectedOffset += slice.DurationMs / 1000.0;
+            if (i > 0)
+                expectedOffset += TrackTimeline.CombinedTransitionSeconds;
+            Assert.Equal(expectedOffset, slices[i].SessionStartSeconds, 3);
+            expectedOffset += slices[i].DurationMs / 1000.0;
         }
     }
 
