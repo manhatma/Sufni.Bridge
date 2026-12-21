@@ -131,12 +131,14 @@ public class DamperVelocityHistogramPlot(Plot plot) : TelemetryPlot(plot)
         ordered.Sort((a, b) => b.AbsMid.CompareTo(a.AbsMid));
 
         var trimmed = 0.0;
-        var limit = ordered.Count > 0 ? ordered[0].AbsMid : 0.0;
+        var limit = ordered.Count > 0 ? ordered[0].AbsMid + step / 2.0 : 0.0;
         foreach (var (absMid, mass) in ordered)
         {
             if (trimmed + mass > allowedTrim)
             {
-                limit = absMid;
+                // Return the outer edge of the retained bin (not its midpoint) so the outermost
+                // bars are not sliced in half against the left/right plot borders.
+                limit = absMid + step / 2.0;
                 break;
             }
             trimmed += mass;

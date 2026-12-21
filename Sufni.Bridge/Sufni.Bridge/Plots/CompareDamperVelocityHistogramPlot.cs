@@ -133,12 +133,13 @@ public class CompareDamperVelocityHistogramPlot(Plot plot) : SufniPlot(plot)
         ordered.Sort((a, b) => b.AbsMid.CompareTo(a.AbsMid));
 
         var trimmed = 0.0;
-        var limit = ordered.Count > 0 ? ordered[0].AbsMid : 0.0;
+        var limit = ordered.Count > 0 ? ordered[0].AbsMid + step / 2.0 : 0.0;
         foreach (var (absMid, mass) in ordered)
         {
             if (trimmed + mass > allowedTrim)
             {
-                limit = absMid;
+                // Return the outer edge of the retained bin so the outermost step is not clipped.
+                limit = absMid + step / 2.0;
                 break;
             }
             trimmed += mass;

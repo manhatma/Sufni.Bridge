@@ -413,4 +413,39 @@ public class AuditFixTests
         Assert.True(p95.CompressionP95 >= 380.0, $"Expected undiluted CompressionP95, got {p95.CompressionP95}");
         Assert.True(p95.ReboundP95 <= -280.0, $"Expected undiluted ReboundP95, got {p95.ReboundP95}");
     }
+
+    [Fact]
+    public void DamperVelocityHistogramPlots_AxisLimitCoversOuterEdgeOfRetainedBin()
+    {
+        // Shock velocities ±110 mm/s land in bins [-125, -100] and [100, 125] (step = 25 mm/s,
+        // midpoint = 112.5 mm/s). Limit must reach 125 mm/s (outer edge), not slice the bar at 112.5!
+        var linkage = CreateLinearLinkage(maxRearStroke: 65.0, leverage: 2.5);
+        var wheelVel = new double[] { 275.0, -275.0, 275.0, -275.0 }; // 275 / 2.5 = 110 mm/s shock
+        var rearShock = new double[] { 20.0, 25.0, 20.0, 25.0 };
+        var rearTravel = rearShock.Select(s => s * 2.5).ToArray();
+        var stroke = new Stroke(0, 3, 0.04, rearTravel, wheelVel, linkage.MaxRearTravel);
+
+        var data = new TelemetryData
+        {
+            SampleRate = 100,
+            Linkage = linkage,
+            Front = new Suspension { Present = false, Strokes = new Strokes() },
+            Rear = new Suspension
+            {
+                Present = true, Travel = rearTravel, ShockTravel = rearShock, Velocity = wheelVel,
+                Strokes = new Strokes { Compressions = [stroke], Rebounds = [], Idlings = [] }
+            }
+        };
+
+        var singlePlot = new Plot();
+        new DamperVelocityHistogramPlot(singlePlot).LoadTelemetryData(data);
+        Assert.Equal(-125.0, singlePlot.Axes.Bottom.Min, 6);
+        Assert.Equal(125.0, singlePlot.Axes.Bottom.Max, 6);
+
+        var comparePlot = new Plot();
+        new CompareDamperVelocityHistogramPlot(comparePlot).LoadMultipleSessions(
+            [(data, Color.FromHex("#3288bd"), LinePattern.Solid, "Run 1")]);
+        Assert.Equal(-125.0, comparePlot.Axes.Bottom.Min, 6);
+        Assert.Equal(125.0, comparePlot.Axes.Bottom.Max, 6);
+    }
 }
