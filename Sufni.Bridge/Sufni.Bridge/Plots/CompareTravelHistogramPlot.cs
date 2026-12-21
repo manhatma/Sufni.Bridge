@@ -35,20 +35,22 @@ public class CompareTravelHistogramPlot(Plot plot, SuspensionType type) : SufniP
             if (maxTime > globalMaxTime) globalMaxTime = maxTime;
             if (histData.MaxTravelMm > globalMaxTravel) globalMaxTravel = histData.MaxTravelMm;
 
-            var firstLeft = histData.TravelMidsMm.Count > 0 && histData.BarWidthsMm.Count > 0
-                ? histData.TravelMidsMm[0] - histData.BarWidthsMm[0] / 2.0
-                : 0.0;
-            var pxs = new System.Collections.Generic.List<double> { firstLeft };
-            var pys = new System.Collections.Generic.List<double> { 0 };
-            for (var i = 0; i < histData.TravelMidsMm.Count; i++)
+            var edges = histData.BinEdgesMm;
+            var binCount = histData.TimePercentage.Count;
+            if (edges is null || edges.Count != binCount + 1) continue;
+
+            // Build a true step polygon from the contiguous bin edges [left, right] rather than
+            // bar-gapped widths, avoiding diagonal bevels, a gap at x=0, and right-edge fold-back.
+            var pxs = new List<double>(binCount * 2 + 2) { edges[0] };
+            var pys = new List<double>(binCount * 2 + 2) { 0 };
+            for (var i = 0; i < binCount; i++)
             {
-                var hw = (histData.BarWidthsMm.Count > i ? histData.BarWidthsMm[i] : histData.BarWidthsMm[0]) / 2.0;
-                pxs.Add(histData.TravelMidsMm[i] - hw);
+                pxs.Add(edges[i]);
                 pys.Add(histData.TimePercentage[i]);
-                pxs.Add(histData.TravelMidsMm[i] + hw);
+                pxs.Add(edges[i + 1]);
                 pys.Add(histData.TimePercentage[i]);
             }
-            pxs.Add(histData.MaxTravelMm);
+            pxs.Add(edges[^1]);
             pys.Add(0);
             var polygon = Plot.Add.Polygon(pxs.ToArray(), pys.ToArray());
             polygon.FillStyle.Color = color.WithOpacity(0.15f);

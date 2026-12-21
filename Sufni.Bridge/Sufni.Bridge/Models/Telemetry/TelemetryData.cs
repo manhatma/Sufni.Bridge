@@ -66,7 +66,8 @@ public record DetailedTravelHistogramData(
     List<double> TimePercentage,
     List<double> BarWidthsMm,
     List<double> BarWidthsPercentage,
-    double MaxTravelMm);
+    double MaxTravelMm,
+    List<double>? BinEdgesMm = null);
 
 public record VelocityStatistics(
     double AverageRebound,
@@ -1278,16 +1279,21 @@ public class TelemetryData
             histLen = (int)Math.Ceiling(maxTravel / binSizeMm.Value);
             travelBins = new double[histLen + 1];
             for (var i = 0; i <= histLen; i++)
-                travelBins[i] = i * binSizeMm.Value;
+                travelBins[i] = Math.Min(i * binSizeMm.Value, maxTravel);
 
             hist = new double[histLen];
             foreach (var stroke in suspension.Strokes.Compressions.Concat(suspension.Strokes.Rebounds).Concat(suspension.Strokes.Idlings))
             {
+                if (stroke.End < stroke.Start || stroke.Start < 0 || stroke.End >= suspension.Travel.Length)
+                    continue;
                 for (var i = stroke.Start; i <= stroke.End; i++)
                 {
-                    totalCount++;
                     var idx = Math.Min((int)(suspension.Travel[i] / binSizeMm.Value), histLen - 1);
-                    if (idx >= 0) hist[idx] += 1;
+                    if (idx >= 0)
+                    {
+                        hist[idx] += 1;
+                        totalCount++;
+                    }
                 }
             }
         }
@@ -1352,7 +1358,8 @@ public class TelemetryData
             [.. hist],
             widthsMm,
             widthsPercentage,
-            maxTravel);
+            maxTravel,
+            [.. travelBins]);
     }
 
     public StackedHistogramData CalculateVelocityHistogram(SuspensionType type) =>

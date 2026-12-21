@@ -477,4 +477,45 @@ public class AuditFixTests
         new LowSpeedVelocityHistogramPlot(new Plot(), SuspensionType.Front).LoadTelemetryData(data);
         new VelocityDistributionComparisonPlot(new Plot()).LoadTelemetryData(data);
     }
+
+    [Fact]
+    public void CompareTravelHistogram_NonMultipleMaxTravel_HasContiguousStepEdgesWithoutFoldBack()
+    {
+        // 170 * sin(64°) ≈ 152.79 mm is not a multiple of 2.5 mm.
+        var linkage = CreateLinearLinkage(maxFrontStroke: 170.0, headAngle: 64.0);
+        var maxF = linkage.MaxFrontTravel;
+        var travel = new double[] { 0.0, 20.0, 50.0, 100.0, maxF };
+        var vel = new double[] { 100.0, 200.0, 300.0, 200.0, 50.0 };
+        var stroke = new Stroke(0, 4, 0.05, travel, vel, maxF);
+
+        var data = new TelemetryData
+        {
+            SampleRate = 100,
+            Linkage = linkage,
+            Front = new Suspension
+            {
+                Present = true, Travel = travel, Velocity = vel,
+                Strokes = new Strokes { Compressions = [stroke], Rebounds = [], Idlings = [] }
+            },
+            Rear = new Suspension { Present = false, Strokes = new Strokes() }
+        };
+
+        var hist = data.CalculateDetailedTravelHistogram(SuspensionType.Front, 2.5);
+        Assert.NotNull(hist.BinEdgesMm);
+        Assert.Equal(0.0, hist.BinEdgesMm![0], 6);
+        Assert.Equal(maxF, hist.BinEdgesMm[^1], 6);
+        Assert.Equal(100.0, hist.TimePercentage.Sum(), 6);
+
+        var plot = new Plot();
+        new CompareTravelHistogramPlot(plot, SuspensionType.Front).LoadMultipleSessions(
+            [(data, Color.FromHex("#d53e4f"), LinePattern.Solid, "Run A")]);
+
+        var poly = plot.GetPlottables<ScottPlot.Plottables.Polygon>().Single();
+        Assert.Equal(0.0, poly.Coordinates[0].X, 6);
+        Assert.Equal(maxF, poly.Coordinates[^1].X, 6);
+        // Step polygon X coordinates must be monotonically non-decreasing (no backward fold or bevel).
+        for (var i = 1; i < poly.Coordinates.Count; i++)
+            Assert.True(poly.Coordinates[i].X >= poly.Coordinates[i - 1].X,
+                $"Polygon X moved backwards at vertex {i}: {poly.Coordinates[i - 1].X} -> {poly.Coordinates[i].X}");
+    }
 }
