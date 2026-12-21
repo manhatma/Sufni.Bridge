@@ -798,4 +798,32 @@ public class AuditFixTests
         Assert.True(combinedPlot.Axes.Left.Max < Math.Min(0.0, smoothedMin),
             $"Expected combined top limit ({combinedPlot.Axes.Left.Max}) strictly above min ({smoothedMin})");
     }
+
+    [Fact]
+    public void ComparePositionVelocityPlot_MissingMaxStroke_FallsBackToDataMax()
+    {
+        var linkage = new Linkage(Guid.NewGuid(), "NoMaxStroke", 90.0, null, null, 1250.0, "0,2.5\n100,2.5\n");
+        var travel = new double[] { 10.0, 60.0, 120.0, 50.0 };
+        var vel = new double[] { 400.0, 800.0, -500.0, -300.0 };
+        var stroke = new Stroke(0, 3, 0.04, travel, vel, 120.0);
+
+        var data = new TelemetryData
+        {
+            SampleRate = 100,
+            Linkage = linkage,
+            Front = new Suspension
+            {
+                Present = true, Travel = travel, Velocity = vel,
+                Strokes = new Strokes { Compressions = [stroke], Rebounds = [], Idlings = [] }
+            },
+            Rear = new Suspension { Present = false, Strokes = new Strokes() }
+        };
+
+        var plot = new Plot();
+        new ComparePositionVelocityPlot(plot, SuspensionType.Front).LoadMultipleSessions(
+            [(data, Color.FromHex("#3288bd"), LinePattern.Solid, "Run 1")]);
+
+        Assert.Equal(0.0, plot.Axes.Bottom.Min, 6);
+        Assert.Equal(120.0, plot.Axes.Bottom.Max, 6);
+    }
 }

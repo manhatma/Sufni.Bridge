@@ -32,21 +32,24 @@ public class ComparePositionVelocityPlot(Plot plot, SuspensionType type) : Sufni
             var suspension = type == SuspensionType.Front ? data.Front : data.Rear;
             if (!suspension.Present) continue;
 
-            var maxStroke = type == SuspensionType.Front
-                ? data.Linkage.MaxFrontStroke
-                : data.Linkage.MaxRearStroke;
-            if (maxStroke is null) continue;
-
             var pvData = type == SuspensionType.Front
                 ? data.CalculateForkPositionVelocityData()
                 : data.CalculateDamperPositionVelocityData();
             if (pvData.Travel.Length == 0) continue;
 
-            if (maxStroke.Value > sharedMaxTravel) sharedMaxTravel = maxStroke.Value;
+            var maxStroke = (type == SuspensionType.Front
+                ? data.Linkage.MaxFrontStroke
+                : data.Linkage.MaxRearStroke) ?? 0.0;
+            if (!(maxStroke > 0) || !double.IsFinite(maxStroke))
+            {
+                foreach (var t in pvData.Travel)
+                    if (double.IsFinite(t) && t > maxStroke) maxStroke = t;
+            }
+            if (maxStroke > sharedMaxTravel) sharedMaxTravel = maxStroke;
 
             foreach (var v in pvData.Velocity)
             {
-                if (double.IsNaN(v)) continue;
+                if (!double.IsFinite(v)) continue;
                 if (v > 0)
                     velocityMaxPositive = Math.Max(velocityMaxPositive, v);
                 else
@@ -55,6 +58,9 @@ public class ComparePositionVelocityPlot(Plot plot, SuspensionType type) : Sufni
 
             cached.Add((color, pvData));
         }
+
+        if (!(sharedMaxTravel > 0) || !double.IsFinite(sharedMaxTravel))
+            sharedMaxTravel = 1.0;
 
         // Pass 2: draw each session's phase portrait (NaN gaps handled by Scatter).
         // Decimate only the plotted polyline; axis-limit scan above stays on the full arrays.
