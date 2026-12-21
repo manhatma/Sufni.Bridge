@@ -103,4 +103,61 @@ public class AuditFixTests
         Assert.NotNull(gaussBeta);
         Assert.InRange(gaussBeta.Value, 1.85, 2.15);
     }
+
+    [Fact]
+    public void PositionVelocityPlots_WithStrokeGapNaN_SetFiniteRoundedBottomYLimit()
+    {
+        // Two strokes separated by > 10 samples insert a NaN gap in PositionVelocityData.
+        // Previously Math.Max(velocityMaxNegative, Math.Abs(NaN)) poisoned bottomLimit to NaN.
+        var travel = new double[40];
+        var vel = new double[40];
+        for (var i = 0; i < 5; i++) { travel[i] = 10 + i * 10; vel[i] = 1000.0; }
+        for (var i = 25; i < 30; i++) { travel[i] = 50 - (i - 25) * 8; vel[i] = -1200.0; }
+
+        var linkage = CreateLinearLinkage(maxFrontStroke: 170.0, headAngle: 90.0, maxRearStroke: 65.0, leverage: 2.5);
+        var s1 = new Stroke(0, 4, 0.05, travel, vel, 170.0);
+        var s2 = new Stroke(25, 29, 0.05, travel, vel, 170.0);
+
+        var data = new TelemetryData
+        {
+            SampleRate = 100,
+            Linkage = linkage,
+            Front = new Suspension
+            {
+                Present = true,
+                Travel = travel,
+                Velocity = vel,
+                Strokes = new Strokes { Compressions = [s1], Rebounds = [s2], Idlings = [] }
+            },
+            Rear = new Suspension
+            {
+                Present = true,
+                Travel = travel,
+                ShockTravel = travel.Select(w => w / 2.5).ToArray(),
+                Velocity = vel,
+                Strokes = new Strokes { Compressions = [s1], Rebounds = [s2], Idlings = [] }
+            }
+        };
+
+        // Comparison plot (wheel domain): maxPositive=1000 → top=1500; maxNegative=1200 → bottom=-1500
+        var cmpPlot = new Plot();
+        new PositionVelocityComparisonPlot(cmpPlot).LoadTelemetryData(data);
+        Assert.True(double.IsFinite(cmpPlot.Axes.Left.Min));
+        Assert.Equal(-1500.0, cmpPlot.Axes.Left.Min, 6);
+        Assert.Equal(1500.0, cmpPlot.Axes.Left.Max, 6);
+
+        // Front (fork domain, headAngle=90° → same values)
+        var frontPlot = new Plot();
+        new PositionVelocityPlot(frontPlot, SuspensionType.Front).LoadTelemetryData(data);
+        Assert.True(double.IsFinite(frontPlot.Axes.Left.Min));
+        Assert.Equal(-1500.0, frontPlot.Axes.Left.Min, 6);
+        Assert.Equal(1500.0, frontPlot.Axes.Left.Max, 6);
+
+        // Rear (damper domain, leverage=2.5 → maxPositive=400, maxNegative=480 → ±1000 / ±500)
+        var rearPlot = new Plot();
+        new PositionVelocityPlot(rearPlot, SuspensionType.Rear).LoadTelemetryData(data);
+        Assert.True(double.IsFinite(rearPlot.Axes.Left.Min));
+        Assert.Equal(-1000.0, rearPlot.Axes.Left.Min, 6);
+        Assert.Equal(500.0, rearPlot.Axes.Left.Max, 6);
+    }
 }

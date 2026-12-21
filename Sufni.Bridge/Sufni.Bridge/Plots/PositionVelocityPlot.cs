@@ -54,6 +54,7 @@ public class PositionVelocityPlot(Plot plot, SuspensionType type) : TelemetryPlo
 
             foreach (var v in data.Velocity)
             {
+                if (!double.IsFinite(v)) continue;
                 if (v > 0)
                     velocityMaxPositive = Math.Max(velocityMaxPositive, v);
                 else

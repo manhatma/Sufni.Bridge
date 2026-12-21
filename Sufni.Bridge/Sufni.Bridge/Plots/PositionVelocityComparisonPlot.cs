@@ -48,6 +48,7 @@ public class PositionVelocityComparisonPlot(Plot plot) : TelemetryPlot(plot)
 
                 foreach (var v in data.Velocity)
                 {
+                    if (!double.IsFinite(v)) continue;
                     if (v > 0)
                         velocityMaxPositive = Math.Max(velocityMaxPositive, v);
                     else
