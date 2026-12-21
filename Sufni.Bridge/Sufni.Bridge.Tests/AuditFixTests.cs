@@ -659,4 +659,51 @@ public class AuditFixTests
         Assert.Equal(30.0, metrics.RearSagPct!.Value, 3);
         Assert.Equal(30.0, metrics.DamperSagPct!.Value, 3);
     }
+
+    [Fact]
+    public void CumulativeTravel_GuardsSampleRate_SkipsDeadBandAndTransitionRamps()
+    {
+        var linkage = CreateLinearLinkage();
+
+        // SampleRate == 0 must return empty rather than Infinity.
+        var badRate = new TelemetryData
+        {
+            SampleRate = 0,
+            Linkage = linkage,
+            Front = new Suspension { Present = true, Velocity = [100.0, 200.0], Strokes = new Strokes() },
+            Rear = new Suspension { Present = false, Strokes = new Strokes() }
+        };
+        Assert.Empty(badRate.CalculateCumulativeTravel(SuspensionType.Front));
+
+        // 100 samples @ 100 Hz:
+        //  [0..9]   active stroke at +500 mm/s (50 mm)
+        //  [10..59] unmasked synthetic 0.5 s transition ramp at +400 mm/s (would add 200 mm!)
+        //  [60..99] active stroke with ±0.2 mm/s dead-band noise (< 0.758 mm/s deadBand)
+        var vel = new double[100];
+        var trv = new double[100];
+        for (var i = 0; i < 10; i++) { vel[i] = 500.0; trv[i] = i * 5.0; }
+        for (var i = 10; i < 60; i++) { vel[i] = 400.0; trv[i] = 50.0 + (i - 10) * 2.0; }
+        for (var i = 60; i < 100; i++) { vel[i] = (i & 1) == 0 ? 0.2 : -0.2; trv[i] = 150.0; }
+
+        var s1 = new Stroke(0, 9, 0.1, trv, vel, 160.0);
+        var s2 = new Stroke(60, 99, 0.4, trv, vel, 160.0);
+        var data = new TelemetryData
+        {
+            SampleRate = 100,
+            Linkage = linkage,
+            Front = new Suspension
+            {
+                Present = true, Travel = trv, Velocity = vel, TravelPerLsb = 0.00758,
+                Strokes = new Strokes { Compressions = [s1, s2], Rebounds = [], Idlings = [] }
+            },
+            Rear = new Suspension { Present = false, Strokes = new Strokes() }
+        };
+
+        var cum = data.CalculateCumulativeTravel(SuspensionType.Front);
+        Assert.Equal(100, cum.Length);
+        // Only the 10 active samples at 500 mm/s * 0.01 s = 50 mm should accumulate.
+        Assert.Equal(50.0, cum[^1], 6);
+        // Ramp interval stays flat at 50 mm.
+        Assert.Equal(cum[9], cum[59], 6);
+    }
 }

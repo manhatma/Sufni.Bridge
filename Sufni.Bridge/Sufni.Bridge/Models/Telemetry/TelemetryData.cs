@@ -1992,19 +1992,46 @@ public class TelemetryData
     private double[] CalculateCumulativeTravelCore(SuspensionType type)
     {
         var suspension = type == SuspensionType.Front ? Front : Rear;
-        if (!suspension.Present || suspension.Velocity is not { Length: > 0 })
+        if (!suspension.Present || suspension.Velocity is not { Length: > 0 } || SampleRate <= 0)
         {
             return [];
         }
 
         var dt = 1.0 / SampleRate;
         var velocity = suspension.Velocity;
+        var deadBand = type == SuspensionType.Front
+            ? FrontVelocityDeadBand()
+            : RearWheelVelocityDeadBand();
+
+        // Restrict integration to active strokes when stroke segmentation is present: this
+        // excludes both stationary idle noise and the synthetic 0.5 s transition ramps inserted
+        // between sub-sessions in combined sessions (FilterStrokesSegmented never covers ramps).
+        bool[]? activeMask = null;
+        if (suspension.Strokes is { } strokes)
+        {
+            var hasAny = false;
+            var mask = new bool[velocity.Length];
+            void Mark(Stroke[]? list)
+            {
+                if (list is null) return;
+                foreach (var s in list)
+                {
+                    if (s.End < s.Start || s.Start < 0) continue;
+                    var hi = Math.Min(s.End, velocity.Length - 1);
+                    for (var i = s.Start; i <= hi; i++) { mask[i] = true; hasAny = true; }
+                }
+            }
+            Mark(strokes.Compressions);
+            Mark(strokes.Rebounds);
+            if (hasAny) activeMask = mask;
+        }
+
         var cum = new double[velocity.Length];
         var sum = 0.0;
         for (var i = 0; i < velocity.Length; i++)
         {
             var v = velocity[i];
-            if (!double.IsNaN(v))
+            if ((activeMask is null || activeMask[i]) && double.IsFinite(v) && Math.Abs(v) > deadBand)
             {
                 sum += Math.Abs(v) * dt;
             }
