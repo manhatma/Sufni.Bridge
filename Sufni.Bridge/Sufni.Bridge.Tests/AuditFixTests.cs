@@ -358,4 +358,29 @@ public class AuditFixTests
         var travelBins = new double[] { 0.0, 75.0, 150.0 };
         Assert.Equal([0, 0, 1], TelemetryData.Digitize([0.0, 74.99995, 150.0], travelBins));
     }
+
+    [Fact]
+    public void VelocitySymmetry_OffsetsBinsByDeadBandForUniformFirstBinWidth()
+    {
+        // With deadBand = 6.5 and binStep = 10:
+        //   +8 mm/s and -14 mm/s both sit inside the first 10 mm/s bin [6.5, 16.5) → Sym = 1.0.
+        // Previously +8 landed in k=0 ([6.5, 10)) while -14 landed in k=1 ([10, 20)) → Sym = 0.0!
+        var vel = new double[] { 8.0, -14.0 };
+        var trv = new double[] { 20.0, 22.0 };
+        var stroke = new Stroke(0, 1, 0.01, trv, vel, 160.0);
+        var data = new TelemetryData
+        {
+            SampleRate = 860,
+            Linkage = CreateLinearLinkage(),
+            Front = new Suspension
+            {
+                Present = true, Travel = trv, Velocity = vel,
+                Strokes = new Strokes { Compressions = [stroke], Rebounds = [], Idlings = [] }
+            },
+            Rear = new Suspension { Present = false, Strokes = new Strokes() }
+        };
+
+        var sym = data.CalculateVelocitySymmetry(SuspensionType.Front, binStep: 10.0, deadBand: 6.5, absLimit: 200.0);
+        Assert.Equal(1.0, sym, 6);
+    }
 }

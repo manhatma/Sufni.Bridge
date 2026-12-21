@@ -1548,6 +1548,9 @@ public class TelemetryData
         double deadBand,
         double absLimit)
     {
+        if (!(binStep > 0) || !double.IsFinite(binStep))
+            return 0.0;
+
         var pos = new Dictionary<int, double>();
         var neg = new Dictionary<int, double>();
 
@@ -1557,7 +1560,9 @@ public class TelemetryData
             if (absVelocity <= deadBand || absVelocity >= absLimit)
                 continue;
 
-            var k = (int)(absVelocity / binStep);
+            // Offset by deadBand so the first bin [deadBand, deadBand + binStep) has the same
+            // width as all subsequent bins instead of shrinking to (binStep - deadBand).
+            var k = (int)((absVelocity - deadBand) / binStep);
             var buckets = velocity > 0 ? pos : neg;
             buckets[k] = buckets.GetValueOrDefault(k) + 1.0;
         }
