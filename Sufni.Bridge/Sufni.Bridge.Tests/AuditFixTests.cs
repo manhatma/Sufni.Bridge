@@ -336,4 +336,26 @@ public class AuditFixTests
         Assert.InRange(air.End, 1.15, 1.25);
         Assert.InRange(air.End - air.Start, 0.42, 0.58);
     }
+
+    [Fact]
+    public void Digitize_VelocityZeroAndNegativeNearZero_AreSymmetricWithoutPositiveBias()
+    {
+        var bins = new double[] { -200.0, -100.0, 0.0, 100.0, 200.0 };
+        // Tiny negative velocities must stay in [-100, 0] (bin 1), not leak into [0, +100] (bin 2).
+        var nearZero = TelemetryData.Digitize([-0.00005, -0.00001, 0.00001, 0.00005], bins);
+        Assert.Equal([1, 1, 2, 2], nearZero);
+
+        // Exact edge symmetry: -100 mirrors +100 into the outer bins (0 and 3).
+        var edges = TelemetryData.Digitize([-100.0, 100.0], bins);
+        Assert.Equal([0, 3], edges);
+
+        // Exact zeros split evenly between [-100, 0] (bin 1) and [0, +100] (bin 2).
+        var zeros = TelemetryData.Digitize([0.0, 0.0, 0.0, 0.0], bins);
+        Assert.Equal(2, zeros.Count(b => b == 1));
+        Assert.Equal(2, zeros.Count(b => b == 2));
+
+        // Travel bins [0, 75, 150]: 0 stays in bin 0, 150 stays in last bin 1.
+        var travelBins = new double[] { 0.0, 75.0, 150.0 };
+        Assert.Equal([0, 0, 1], TelemetryData.Digitize([0.0, 74.99995, 150.0], travelBins));
+    }
 }

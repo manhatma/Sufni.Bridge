@@ -245,24 +245,41 @@ public class TelemetryData
         return bins;
     }
 
-    private static int[] Digitize(double[] data, double[] bins)
+    internal static int[] Digitize(double[] data, double[] bins)
     {
         var inds = new int[data.Length];
         if (bins.Length < 2) return inds;
 
         var maxBin = bins.Length - 2;
+        var zeroToggle = false;
         for (var k = 0; k < data.Length; k++)
         {
-            var i = Array.BinarySearch(bins, data[k]);
-            if (i < 0) i = ~i;
-            // If current value is not exactly a bin boundary, we subtract 1 to make
-            // the digitized slice indexed from 0 instead of 1. We do the same if a
-            // value would exceed existing bins.
-            if (i >= bins.Length || data[k] >= bins[^1] || Math.Abs(data[k] - bins[i]) > 0.0001)
+            var x = data[k];
+            var idx = Array.BinarySearch(bins, x);
+            int bin;
+            if (idx < 0)
             {
-                i -= 1;
+                // Strictly inside (bins[~idx - 1], bins[~idx]) or outside the bin range.
+                bin = (~idx) - 1;
             }
-            inds[k] = Math.Clamp(i, 0, maxBin);
+            else if (x == 0.0 && idx > 0 && idx < bins.Length - 1)
+            {
+                // Exact 0 sitting on an interior velocity edge: split evenly between
+                // [-step, 0] and [0, +step] so zeros do not systematically inflate positive bins.
+                bin = zeroToggle ? idx : idx - 1;
+                zeroToggle = !zeroToggle;
+            }
+            else if (x < 0.0 && idx > 0)
+            {
+                // Mirror-symmetric edge placement for negative velocities (-100 → [-200, -100]).
+                bin = idx - 1;
+            }
+            else
+            {
+                bin = idx;
+            }
+
+            inds[k] = Math.Clamp(bin, 0, maxBin);
         }
         return inds;
     }
