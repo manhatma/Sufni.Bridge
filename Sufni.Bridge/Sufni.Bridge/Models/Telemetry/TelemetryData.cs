@@ -330,9 +330,12 @@ public class TelemetryData
                     f.AirCandidate = false;
                     r.AirCandidate = false;
 
+                    // True dual-wheel flight begins once the second wheel leaves the takeoff lip
+                    // (Max of starts) and ends when the first wheel touches down (Min of ends).
+                    // f.Overlaps(r) already guarantees Max(Start) < Min(End).
                     var at = new Airtime
                     {
-                        Start = Math.Min(f.Start, r.Start) / (double)SampleRate,
+                        Start = Math.Max(f.Start, r.Start) / (double)SampleRate,
                         End = Math.Min(f.End, r.End) / (double)SampleRate
                     };
                     airtimes.Add(at);

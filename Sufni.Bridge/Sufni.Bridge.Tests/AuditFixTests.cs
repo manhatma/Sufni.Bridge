@@ -284,4 +284,56 @@ public class AuditFixTests
         // Rear clearly faster than front (+5 %, kicking!) → Critical (previously Acceptable up to +15 %!)
         Assert.Equal(BalanceStatus.Critical, BalanceTargetDefaults.Classify(def, -10, 0, 5.0));
     }
+
+    [Fact]
+    public void CalculateAirTimes_StaggeredTakeoff_StartsWhenSecondWheelLeavesGround()
+    {
+        // Front leaves takeoff lip at t = 0.50 s and lands at 1.30 s; rear leaves at 0.70 s
+        // and lands at 1.20 s. Both wheels are airborne on [0.70, 1.20] s (~0.50 s), not [0.50, 1.20] s.
+        const int sr = 200;
+        const int n = sr * 2; // 2.0 s
+        var front = new double[n];
+        var rear = new double[n];
+
+        double Profile(double t, double airStart, double airEnd)
+        {
+            if (t < airStart - 0.10) return 40.0 + 15.0 * Math.Sin(2.0 * Math.PI * 5.0 * t);
+            if (t < airStart) return 40.0 * (airStart - t) / 0.10;
+            if (t <= airEnd) return 0.0;
+            if (t < airEnd + 0.12) return 110.0 * (t - airEnd) / 0.12; // ~917 mm/s landing impact
+            return Math.Max(30.0, 110.0 - 150.0 * (t - airEnd - 0.12));
+        }
+
+        for (var i = 0; i < n; i++)
+        {
+            var t = i / (double)sr;
+            front[i] = Profile(t, 0.50, 1.30);
+            rear[i] = Profile(t, 0.70, 1.20);
+        }
+
+        var linkage = CreateLinearLinkage(maxFrontStroke: 160.0, headAngle: 90.0, maxRearStroke: 64.0, leverage: 2.5);
+        var raw = new TelemetryData
+        {
+            SampleRate = sr,
+            Linkage = linkage,
+            Front = new Suspension
+            {
+                Present = true, Travel = front, ShockTravel = (double[])front.Clone(),
+                TravelPerLsb = 0.00758, Strokes = new Strokes()
+            },
+            Rear = new Suspension
+            {
+                Present = true, Travel = rear, ShockTravel = rear.Select(w => w / 2.5).ToArray(),
+                TravelPerLsb = 0.00284, Strokes = new Strokes()
+            }
+        };
+
+        var processed = raw.CreateCroppedCopy(0, n);
+
+        Assert.Single(processed.Airtimes);
+        var air = processed.Airtimes[0];
+        Assert.InRange(air.Start, 0.65, 0.78);
+        Assert.InRange(air.End, 1.15, 1.25);
+        Assert.InRange(air.End - air.Start, 0.42, 0.58);
+    }
 }
