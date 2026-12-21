@@ -1,6 +1,5 @@
 using System;
 using System.Linq;
-using MathNet.Numerics.Statistics;
 using ScottPlot;
 using ScottPlot.TickGenerators;
 using Sufni.Bridge.Models.Telemetry;
@@ -11,72 +10,6 @@ public class VelocityDistributionComparisonPlot(Plot plot) : TelemetryPlot(plot)
 {
     // Display range ±2 m/s
     private const double VelocityLimitMs = 2.0;
-
-    private static readonly Color StatColor = Color.FromHex("#FFD700");
-
-    private void AddStatsBox(TelemetryData telemetryData, double topLimit)
-    {
-        static string N(double v, int w = 7) =>
-            v.ToString("F1").PadLeft(w).Replace(' ', '\u00A0');
-
-        (double ac, double p5c, double mc, double ar, double p5r, double mr)
-            GetStats(SuspensionType type)
-        {
-            var s = telemetryData.CalculateVelocityStatistics(type);
-            var sus = type == SuspensionType.Front ? telemetryData.Front : telemetryData.Rear;
-            var cv = sus.Strokes.Compressions
-                .SelectMany(x => sus.Velocity[x.Start..(x.End + 1)]).ToList();
-            var rv = sus.Strokes.Rebounds
-                .SelectMany(x => sus.Velocity[x.Start..(x.End + 1)].Select(Math.Abs)).ToList();
-            return (s.AverageCompression,
-                    cv.Count > 0 ? cv.Percentile(95) : 0.0,
-                    s.MaxCompression,
-                    s.AverageRebound,
-                    rv.Count > 0 ? -rv.Percentile(95) : 0.0,
-                    s.MaxRebound);
-        }
-
-        // Single merged box — "mm/s" in the header saves repeating the unit per line
-        string statsText;
-        if (telemetryData.Front.Present && telemetryData.Rear.Present)
-        {
-            var (fac, fp5c, fmc, far, fp5r, fmr) = GetStats(SuspensionType.Front);
-            var (rac, rp5c, rmc, rar, rp5r, rmr) = GetStats(SuspensionType.Rear);
-            statsText =
-                $"mm/s\u00A0\u00A0\u00A0\u00A0\u00A0Front\u00A0\u00A0\u00A0\u00A0\u00A0Rear\n" +
-                $"C\u00A0avg:{N(fac)}\u00A0{N(rac)}\n" +
-                $"R\u00A0avg:{N(far)}\u00A0{N(rar)}\n" +
-                $"C\u00A095th:{N(fp5c)}\u00A0{N(rp5c)}\n" +
-                $"R\u00A095th:{N(fp5r)}\u00A0{N(rp5r)}\n" +
-                $"C\u00A0max:{N(fmc)}\u00A0{N(rmc)}\n" +
-                $"R\u00A0max:{N(fmr)}\u00A0{N(rmr)}";
-        }
-        else
-        {
-            var type = telemetryData.Front.Present ? SuspensionType.Front : SuspensionType.Rear;
-            var (ac, p5c, mc, ar, p5r, mr) = GetStats(type);
-            statsText =
-                $"mm/s\n" +
-                $"C\u00A0avg:{N(ac)}\n" +
-                $"R\u00A0avg:{N(ar)}\n" +
-                $"C\u00A095th:{N(p5c)}\n" +
-                $"R\u00A095th:{N(p5r)}\n" +
-                $"C\u00A0max:{N(mc)}\n" +
-                $"R\u00A0max:{N(mr)}";
-        }
-
-        var box = Plot.Add.Text(statsText, VelocityLimitMs, topLimit * 0.97);
-        box.LabelFontColor = Color.FromHex("#D0D0D0");
-        box.LabelFontSize = 9;
-        box.LabelFontName = "Menlo";
-        box.LabelAlignment = Alignment.UpperRight;
-        box.LabelOffsetX = -5;
-        box.LabelBold = true;
-        box.LabelBackgroundColor = Color.FromHex("#15191C").WithAlpha(210);
-        box.LabelBorderColor = Color.FromHex("#808080").WithAlpha(80);
-        box.LabelBorderWidth = 1;
-        box.LabelPadding = 5;
-    }
 
     public override void LoadTelemetryData(TelemetryData telemetryData)
     {

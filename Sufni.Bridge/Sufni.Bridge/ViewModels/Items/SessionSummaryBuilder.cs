@@ -165,17 +165,15 @@ internal static class SessionSummaryBuilder
             return null;
         }
 
-        var travelStats = telemetryData.CalculateTravelStatistics(type);
         var detailedTravel = telemetryData.CalculateDetailedTravelStatistics(type);
         var velocityStats = telemetryData.CalculateVelocityStatistics(type);
-
         var velocityP95 = telemetryData.CalculateVelocityPercentileStatistics(type);
 
         return new SuspensionSummaryStats(
-            travelStats.Max,
-            travelStats.Average,
+            detailedTravel.Max,
+            detailedTravel.Average,
             detailedTravel.P95,
-            travelStats.Bottomouts,
+            detailedTravel.Bottomouts,
             velocityStats.AverageCompression,
             velocityStats.MaxCompression,
             velocityP95.CompressionP95,

@@ -7,7 +7,6 @@ using System.Numerics;
 using System.Threading;
 using System.Threading.Tasks;
 using MathNet.Numerics;
-using MathNet.Numerics.Distributions;
 using MathNet.Numerics.IntegralTransforms;
 using MathNet.Numerics.Statistics;
 using MessagePack;
@@ -74,11 +73,6 @@ public record VelocityStatistics(
     double MaxRebound,
     double AverageCompression,
     double MaxCompression);
-
-public record ReferenceDistributionData(
-    List<double> Y,
-    List<double> Pdf,
-    double? Beta);
 
 public record VelocityBands(
     double LowSpeedCompression,
@@ -1517,47 +1511,6 @@ public class TelemetryData
             suspension.FineVelocityBins.ToList().GetRange(0, suspension.FineVelocityBins.Length), [.. hist]);
     }
 
-    public static double CalculateVelocityHistogramSymmetry(StackedHistogramData histogram)
-    {
-        if (histogram.Bins.Count < 2 || histogram.Values.Count == 0)
-            return 0.0;
-
-        var step = histogram.Bins[1] - histogram.Bins[0];
-        if (Math.Abs(step) < 1e-9)
-            return 0.0;
-
-        var totalsByHalfStepKey = new Dictionary<long, double>(histogram.Values.Count);
-        for (var i = 0; i < histogram.Values.Count; i++)
-        {
-            var total = histogram.Values[i].Sum();
-            var midpoint = histogram.Bins[i] + step / 2.0;
-            var key = (long)Math.Round(midpoint / step * 2.0);
-            totalsByHalfStepKey[key] = total;
-        }
-
-        double numerator = 0.0;
-        double denominator = 0.0;
-        var processed = new HashSet<long>();
-        foreach (var key in totalsByHalfStepKey.Keys)
-        {
-            var absKey = Math.Abs(key);
-            if (absKey == 0 || processed.Contains(absKey))
-                continue;
-
-            processed.Add(absKey);
-            var positive = totalsByHalfStepKey.GetValueOrDefault(absKey, 0.0);
-            var negative = totalsByHalfStepKey.GetValueOrDefault(-absKey, 0.0);
-            numerator += Math.Abs(positive - negative);
-            denominator += positive + negative;
-        }
-
-        if (denominator <= 1e-9)
-            return 0.0;
-
-        var symmetry = 1.0 - numerator / denominator;
-        return Math.Clamp(symmetry, 0.0, 1.0);
-    }
-
     public double CalculateVelocitySymmetry(
         SuspensionType type,
         double binStep,
@@ -1934,56 +1887,6 @@ public class TelemetryData
 
         return FitSymmetricGeneralizedNormal(
             sampledDeviations.AsSpan(0, sampledDeviationCount));
-    }
-
-    /// <summary>
-    /// Normal distribution for the low-speed velocity histogram.
-    /// Uses fine velocity bin step and population std (matching Python norm.fit / MLE).
-    /// Y values are in mm/s (not converted to m/s).
-    /// </summary>
-    public ReferenceDistributionData CalculateLowSpeedNormalDistribution(SuspensionType type, double highSpeedThreshold)
-    {
-        var suspension = type == SuspensionType.Front ? Front : Rear;
-        var fineStep = suspension.FineVelocityBins[1] - suspension.FineVelocityBins[0];
-
-        // Welford's online algorithm — avoids allocating a list of all velocity samples
-        long n = 0;
-        double mean = 0.0, m2 = 0.0;
-
-        foreach (var s in suspension.Strokes.Compressions.Concat(suspension.Strokes.Rebounds))
-        {
-            if (s.End < s.Start || s.Start < 0 || s.End >= suspension.Velocity.Length) continue;
-            for (var i = s.Start; i <= s.End; i++)
-            {
-                var v = suspension.Velocity[i];
-                n++;
-                var delta = v - mean;
-                mean += delta / n;
-                m2 += delta * (v - mean);
-            }
-        }
-
-        if (n < 1)
-            return new ReferenceDistributionData([], [], 2.0);
-
-        var mu = mean;
-        var std = Math.Sqrt(m2 / n); // population std
-
-        var limit = highSpeedThreshold + 50; // match the plot display range (velocityLimit)
-        const int numPoints = 100;
-        var ny = new double[numPoints];
-        for (int i = 0; i < numPoints; i++)
-        {
-            ny[i] = -limit + i * (2.0 * limit) / (numPoints - 1);
-        }
-
-        var pdf = new List<double>(numPoints);
-        for (int i = 0; i < numPoints; i++)
-        {
-            pdf.Add(Normal.PDF(mu, std, ny[i]) * fineStep * 100);
-        }
-
-        return new ReferenceDistributionData([.. ny], pdf, 2.0);
     }
 
     public TravelStatistics CalculateTravelStatistics(SuspensionType type)

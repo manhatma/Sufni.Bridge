@@ -12,7 +12,7 @@ public class TravelHistogramPlot(Plot plot, SuspensionType type) : TelemetryPlot
 
     private static readonly Color StatColor = Color.FromHex("#FFD700");
 
-    private void AddSmallLabel(string content, double x, double y, int xoffset, int yoffset, Alignment alignment)
+    private void AddSmallLabel(string content, double x, double y)
     {
         var text = Plot.Add.Text(content, x, y);
         text.LabelFontColor = StatColor;
@@ -38,9 +38,9 @@ public class TravelHistogramPlot(Plot plot, SuspensionType type) : TelemetryPlot
         Plot.Add.VerticalLine(statistics.Max, 2f, StatColor, LinePattern.Dashed);
         Plot.Add.VerticalLine(statistics.P95, 2f, StatColor, LinePattern.Dashed);
 
-        AddSmallLabel("avg", statistics.Average, yRangeTop * 0.95, -8, 0, Alignment.MiddleRight);
-        AddSmallLabel("max", statistics.Max, yRangeTop * 0.95, -8, 0, Alignment.MiddleRight);
-        AddSmallLabel("95th", statistics.P95, yRangeTop * 0.95, -8, 0, Alignment.MiddleRight);
+        AddSmallLabel("avg", statistics.Average, yRangeTop * 0.95);
+        AddSmallLabel("max", statistics.Max, yRangeTop * 0.95);
+        AddSmallLabel("95th", statistics.P95, yRangeTop * 0.95);
 
         // Tabular layout with monospace font — use non-breaking spaces (\u00A0) to prevent
         // SVG whitespace normalization from collapsing leading padding spaces

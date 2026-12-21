@@ -29,12 +29,10 @@ public class TravelHistogramComparisonPlot(Plot plot) : TelemetryPlot(plot)
         Plot.Add.VerticalLine(p95Pct, 2f, color, LinePattern.Dashed);
         Plot.Add.VerticalLine(maxPct, 2f, color, LinePattern.Dashed);
 
-        // Front labels: left of line (UpperRight alignment = text ends at the x position)
-        // Rear labels:  right of line (UpperLeft alignment = text starts at the x position), lower y
+        // Front labels sit higher than Rear labels; -90° rotation with LowerCenter places each
+        // label cleanly along the left side of its vertical dashed reference line.
         bool isFront = type == SuspensionType.Front;
         var labelY = isFront ? yRangeTop * 0.92 : yRangeTop * 0.84;
-        var labelAlignment = isFront ? Alignment.UpperRight : Alignment.UpperLeft;
-        var xOffset = isFront ? -4 : 4;
         var labelOffsetY = isFront ? 4 : 10;
 
         void AddLabel(string text, double x)
