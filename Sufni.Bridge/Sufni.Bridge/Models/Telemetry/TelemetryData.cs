@@ -2048,11 +2048,15 @@ public class TelemetryData
     {
         var suspension = type == SuspensionType.Front ? Front : Rear;
         var velocity = suspension.Velocity;
+        var deadBand = type == SuspensionType.Front
+            ? FrontVelocityDeadBand()
+            : RearWheelVelocityDeadBand();
         var compression = new List<double>();
         var rebound = new List<double>();
 
-        // Classify active stroke samples by actual velocity sign so sub-15 mm micro-oscillations
-        // absorbed into an opposite-direction stroke by FilterStrokes never contaminate the other side.
+        // Classify active stroke samples by actual velocity sign outside the ADC dead band,
+        // matching CalculateVelocityBands / Symmetry / Beta so near-zero reversal plateaus
+        // absorbed into strokes by FilterStrokes do not dilute P95.
         foreach (var s in suspension.Strokes.Compressions.Concat(suspension.Strokes.Rebounds))
         {
             if (s.End < s.Start || s.Start < 0 || s.End >= velocity.Length)
@@ -2060,9 +2064,9 @@ public class TelemetryData
             for (var i = s.Start; i <= s.End; i++)
             {
                 var v = velocity[i];
-                if (v > 0)
+                if (v > deadBand)
                     compression.Add(v);
-                else if (v < 0)
+                else if (v < -deadBand)
                     rebound.Add(-v);
             }
         }
@@ -2079,6 +2083,9 @@ public class TelemetryData
     {
         var suspension = type == SuspensionType.Front ? Front : Rear;
         var velocity = suspension.Velocity;
+        var deadBand = type == SuspensionType.Front
+            ? FrontVelocityDeadBand()
+            : RearWheelVelocityDeadBand();
         var compression = new List<double>();
         var rebound = new List<double>();
 
@@ -2089,9 +2096,9 @@ public class TelemetryData
             for (var i = s.Start; i <= s.End; i++)
             {
                 var v = velocity[i];
-                if (v > 0)
+                if (v > deadBand)
                     compression.Add(v);
-                else if (v < 0)
+                else if (v < -deadBand)
                     rebound.Add(-v);
             }
         }
@@ -2119,6 +2126,9 @@ public class TelemetryData
     {
         var suspension = type == SuspensionType.Front ? Front : Rear;
         var velocity = suspension.Velocity;
+        var deadBand = type == SuspensionType.Front
+            ? FrontVelocityDeadBand()
+            : RearWheelVelocityDeadBand();
 
         var csum = 0.0;
         var ccount = 0L;
@@ -2134,13 +2144,13 @@ public class TelemetryData
             for (var i = stroke.Start; i <= stroke.End; i++)
             {
                 var v = velocity[i];
-                if (v > 0)
+                if (v > deadBand)
                 {
                     csum += v;
                     ccount++;
                     if (v > maxc) maxc = v;
                 }
-                else if (v < 0)
+                else if (v < -deadBand)
                 {
                     rsum += v;
                     rcount++;

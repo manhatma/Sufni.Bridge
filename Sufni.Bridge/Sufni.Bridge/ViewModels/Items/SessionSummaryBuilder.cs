@@ -286,7 +286,9 @@ internal static class SessionSummaryBuilder
         var reboundVels = new List<double>(rebSamples);
 
         // Convert wheel velocity to shock velocity only on active stroke samples and classify
-        // by actual velocity sign so merged micro-strokes never contaminate compression/rebound.
+        // by actual velocity sign outside the shock dead band so reversal plateaus and merged
+        // micro-strokes never dilute averages/P95 or contaminate compression/rebound.
+        var shockDeadBand = telemetryData.RearShockVelocityDeadBand();
         var maxVelIdx = Math.Min(shockTravel.Length, rearVelocity.Length) - 1;
         foreach (var stroke in telemetryData.Rear.Strokes.Compressions.Concat(telemetryData.Rear.Strokes.Rebounds))
         {
@@ -296,14 +298,14 @@ internal static class SessionSummaryBuilder
             {
                 var derivative = EvaluateDerivative(coeffs, shockTravel[i]);
                 var v = derivative > 1e-6 ? rearVelocity[i] / derivative : 0.0;
-                if (v > 0)
+                if (v > shockDeadBand)
                 {
                     compressionSum += v;
                     compressionCount++;
                     compressionVels.Add(v);
                     if (v > compressionMax) compressionMax = v;
                 }
-                else if (v < 0)
+                else if (v < -shockDeadBand)
                 {
                     reboundSum += v;
                     reboundCount++;

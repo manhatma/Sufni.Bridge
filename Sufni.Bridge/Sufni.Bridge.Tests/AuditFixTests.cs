@@ -383,4 +383,34 @@ public class AuditFixTests
         var sym = data.CalculateVelocitySymmetry(SuspensionType.Front, binStep: 10.0, deadBand: 6.5, absLimit: 200.0);
         Assert.Equal(1.0, sym, 6);
     }
+
+    [Fact]
+    public void VelocityStatsAndPercentiles_ExcludeDeadBandReversalSamples()
+    {
+        // At 860 Hz with 0.00758 mm/LSB, deadBand ≈ 6.52 mm/s.
+        // Near-zero ±1 mm/s reversal plateau samples absorbed into strokes must not dilute AVG or P95.
+        var vel = new double[] { 200.0, 400.0, 1.0, 0.5, 1.5, -1.0, -0.5, -200.0, -300.0 };
+        var trv = Enumerable.Repeat(30.0, vel.Length).ToArray();
+        var stroke = new Stroke(0, vel.Length - 1, vel.Length / 860.0, trv, vel, 160.0);
+
+        var data = new TelemetryData
+        {
+            SampleRate = 860,
+            Linkage = CreateLinearLinkage(),
+            Front = new Suspension
+            {
+                Present = true, Travel = trv, Velocity = vel, TravelPerLsb = 0.00758,
+                Strokes = new Strokes { Compressions = [stroke], Rebounds = [], Idlings = [] }
+            },
+            Rear = new Suspension { Present = false, Strokes = new Strokes() }
+        };
+
+        var stats = data.CalculateVelocityStatistics(SuspensionType.Front);
+        Assert.Equal(300.0, stats.AverageCompression, 6);
+        Assert.Equal(-250.0, stats.AverageRebound, 6);
+
+        var p95 = data.CalculateVelocityPercentileStatistics(SuspensionType.Front);
+        Assert.True(p95.CompressionP95 >= 380.0, $"Expected undiluted CompressionP95, got {p95.CompressionP95}");
+        Assert.True(p95.ReboundP95 <= -280.0, $"Expected undiluted ReboundP95, got {p95.ReboundP95}");
+    }
 }
