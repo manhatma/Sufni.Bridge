@@ -305,6 +305,8 @@ public static class TrackOverlaySampler
     {
         if (values is null || values.Length == 0)
             return double.NaN;
+        if (i1 <= 0 || i0 >= values.Length)
+            return double.NaN;
         i0 = Math.Clamp(i0, 0, values.Length - 1);
         i1 = Math.Clamp(i1, i0 + 1, values.Length);
 
@@ -377,6 +379,8 @@ public static class TrackOverlaySampler
         if (maxTravel <= 0) return double.NaN;
         if (values is null || values.Length == 0)
             return double.NaN;
+        if (i1 <= 0 || i0 >= values.Length)
+            return double.NaN;
         i0 = Math.Clamp(i0, 0, values.Length - 1);
         i1 = Math.Clamp(i1, i0 + 1, values.Length);
 
@@ -442,6 +446,7 @@ public static class TrackOverlaySampler
     private static double MeanPitch(double[]? pitch, int i0, int i1)
     {
         if (pitch is null || pitch.Length == 0) return double.NaN;
+        if (i1 <= 0 || i0 >= pitch.Length) return double.NaN;
         i0 = Math.Clamp(i0, 0, pitch.Length - 1);
         i1 = Math.Clamp(i1, i0 + 1, pitch.Length);
         double sum = 0; var n = 0;

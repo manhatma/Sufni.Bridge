@@ -518,4 +518,49 @@ public class AuditFixTests
             Assert.True(poly.Coordinates[i].X >= poly.Coordinates[i - 1].X,
                 $"Polygon X moved backwards at vertex {i}: {poly.Coordinates[i - 1].X} -> {poly.Coordinates[i].X}");
     }
+
+    [Fact]
+    public void TrackOverlaySampler_OutOfRangeEdges_ReturnNaNInsteadOfClampingBoundarySample()
+    {
+        // Track spans 4 s with 4 distinct zig-zagged edges: [0..1], [1..2], [2..3], [3..4] s.
+        // Telemetry covers only 2.0 s (20 samples @ 10 Hz), so edges [2..3] and [3..4] sit
+        // completely past telemetry end and must yield NaN rather than repeating sample[19].
+        const int startUnix = 1_700_000_000;
+        var startMs = (long)startUnix * 1000;
+        var points = new TrackPoints
+        {
+            TimeMs = [startMs, startMs + 1000, startMs + 2000, startMs + 3000, startMs + 4000],
+            Lat = [47.0000, 47.0005, 47.0010, 47.0015, 47.0020],
+            Lon = [11.0000, 11.0003, 11.0000, 11.0003, 11.0000],
+            Ele = [500, 495, 490, 485, 480]
+        };
+        var track = SessionTrack.FromSession(points, startUnix, durationSeconds: 4);
+
+        var frontTravel = Enumerable.Repeat(40.0, 20).ToArray();
+        var rearTravel = Enumerable.Repeat(20.0, 20).ToArray();
+        var frontVel = Enumerable.Repeat(500.0, 20).ToArray();
+        var data = new TelemetryData
+        {
+            SampleRate = 10,
+            Linkage = CreateLinearLinkage(maxFrontStroke: 160.0, headAngle: 90.0),
+            Front = new Suspension { Present = true, Travel = frontTravel, Velocity = frontVel, Strokes = new Strokes() },
+            Rear = new Suspension { Present = true, Travel = rearTravel, Velocity = frontVel, Strokes = new Strokes() }
+        };
+
+        var travelOverlay = TrackOverlaySampler.Build(track, data, TrackOverlayMetric.FrontTravel)!;
+        var compOverlay = TrackOverlaySampler.Build(track, data, TrackOverlayMetric.FrontCompression)!;
+        var pitchOverlay = TrackOverlaySampler.Build(track, data, TrackOverlayMetric.Pitch)!;
+
+        Assert.Equal(4, travelOverlay.SegmentPairValues[0].Length);
+        Assert.True(double.IsFinite(travelOverlay.SegmentPairValues[0][0]));
+        Assert.True(double.IsFinite(travelOverlay.SegmentPairValues[0][1]));
+        Assert.True(double.IsNaN(travelOverlay.SegmentPairValues[0][2]));
+        Assert.True(double.IsNaN(travelOverlay.SegmentPairValues[0][3]));
+
+        Assert.True(double.IsFinite(compOverlay.SegmentPairValues[0][0]));
+        Assert.True(double.IsNaN(compOverlay.SegmentPairValues[0][2]));
+
+        Assert.True(double.IsFinite(pitchOverlay.SegmentPairValues[0][0]));
+        Assert.True(double.IsNaN(pitchOverlay.SegmentPairValues[0][2]));
+    }
 }
