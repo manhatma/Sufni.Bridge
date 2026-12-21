@@ -1031,11 +1031,11 @@ public class TelemetryData
             Version = Version,
             SampleRate = SampleRate,
             Timestamp = Timestamp,
-            FrontDropouts = FrontDropouts,
-            RearDropouts = RearDropouts,
+            FrontDropouts = 0,
+            RearDropouts = 0,
             Linkage = Linkage,
-            Front = new Suspension { Present = Front.Present, ClampedSamples = Front.ClampedSamples, TravelPerLsb = Front.TravelPerLsb, Calibration = Front.Calibration, Strokes = new Strokes() },
-            Rear  = new Suspension { Present = Rear.Present, ClampedSamples = Rear.ClampedSamples, TravelPerLsb = Rear.TravelPerLsb, Calibration = Rear.Calibration, Strokes = new Strokes() }
+            Front = new Suspension { Present = Front.Present, ClampedSamples = 0, TravelPerLsb = Front.TravelPerLsb, Calibration = Front.Calibration, Strokes = new Strokes() },
+            Rear  = new Suspension { Present = Rear.Present, ClampedSamples = 0, TravelPerLsb = Rear.TravelPerLsb, Calibration = Rear.Calibration, Strokes = new Strokes() }
         };
 
         var smoother = new WhittakerHendersonSmoother(Parameters.WhOrder, Parameters.WhLambdaFor(SampleRate));
@@ -1044,19 +1044,36 @@ public class TelemetryData
         {
             var s = Math.Max(0, Math.Min(startSample, Front.Travel.Length - 1));
             var e = Math.Max(s + 1, Math.Min(endSample, Front.Travel.Length));
+            var isFullSlice = s == 0 && e == Front.Travel.Length;
             cropped.Front.Travel = Front.Travel[s..e];
+            // Per-sample raw dropout positions are not stored in PSST; preserve the count only
+            // when the slice spans the entire recording so cropped-out faults are not misreported.
+            cropped.FrontDropouts = isFullSlice ? FrontDropouts : 0;
 
-            if (Front.ShockTravel is { Length: > 0 } && Front.ShockTravel.Length == Front.Travel.Length)
-                cropped.Front.ShockTravel = Front.ShockTravel[s..e];
-            else
-                cropped.Front.ShockTravel = ReconstructFrontShockTravel(cropped.Front.Travel);
+            var hasStoredShock = Front.ShockTravel is { Length: > 0 } && Front.ShockTravel.Length == Front.Travel.Length;
+            cropped.Front.ShockTravel = hasStoredShock
+                ? Front.ShockTravel![s..e]
+                : ReconstructFrontShockTravel(cropped.Front.Travel);
 
             var tbins = Linspace(0, Linkage.MaxFrontTravel, Parameters.TravelHistBins + 1);
             var dt = Digitize(cropped.Front.Travel, tbins);
             cropped.Front.TravelBins = tbins;
 
-            var v = ComputeVelocity(smoother.Smooth(FrontWheelTravelForVelocity(
-                cropped.Front.Travel, cropped.Front.ShockTravel, cropped.Front.TravelPerLsb)), SampleRate);
+            var frontWheel = FrontWheelTravelForVelocity(
+                cropped.Front.Travel, cropped.Front.ShockTravel, cropped.Front.TravelPerLsb);
+            if (hasStoredShock)
+            {
+                var clampedCount = 0;
+                for (var i = 0; i < frontWheel.Length; i++)
+                    if (frontWheel[i] < 0) clampedCount++;
+                cropped.Front.ClampedSamples = clampedCount;
+            }
+            else
+            {
+                cropped.Front.ClampedSamples = isFullSlice ? Front.ClampedSamples : 0;
+            }
+
+            var v = ComputeVelocity(smoother.Smooth(frontWheel), SampleRate);
             cropped.Front.Velocity = v;
             var (vbins, dv) = DigitizeVelocity(v, Parameters.VelocityHistStep);
             cropped.Front.VelocityBins = vbins;
@@ -1076,20 +1093,35 @@ public class TelemetryData
         {
             var s = Math.Max(0, Math.Min(startSample, Rear.Travel.Length - 1));
             var e = Math.Max(s + 1, Math.Min(endSample, Rear.Travel.Length));
+            var isFullSlice = s == 0 && e == Rear.Travel.Length;
             cropped.Rear.Travel = Rear.Travel[s..e];
+            cropped.RearDropouts = isFullSlice ? RearDropouts : 0;
 
             // Slice (or reconstruct) ShockTravel to the same window so the smoother sees
             // the finer-quantised shock signal instead of polynomial-mapped wheel travel.
-            if (Rear.ShockTravel is { Length: > 0 } && Rear.ShockTravel.Length == Rear.Travel.Length)
-                cropped.Rear.ShockTravel = Rear.ShockTravel[s..e];
-            else
-                cropped.Rear.ShockTravel = ReconstructShockTravel(cropped.Rear.Travel);
+            var hasStoredShock = Rear.ShockTravel is { Length: > 0 } && Rear.ShockTravel.Length == Rear.Travel.Length;
+            cropped.Rear.ShockTravel = hasStoredShock
+                ? Rear.ShockTravel![s..e]
+                : ReconstructShockTravel(cropped.Rear.Travel);
 
             var tbins = Linspace(0, Linkage.MaxRearTravel, Parameters.TravelHistBins + 1);
             var dt = Digitize(cropped.Rear.Travel, tbins);
             cropped.Rear.TravelBins = tbins;
 
-            var v = ComputeVelocity(SmoothedRearWheelTravel(cropped.Rear.ShockTravel, cropped.Rear.TravelPerLsb, smoother), SampleRate);
+            var repairedShock = RepairedShockTravel(cropped.Rear.ShockTravel, cropped.Rear.TravelPerLsb);
+            if (hasStoredShock)
+            {
+                var clampedCount = 0;
+                for (var i = 0; i < repairedShock.Length; i++)
+                    if (Linkage.Polynomial.Evaluate(repairedShock[i]) < 0) clampedCount++;
+                cropped.Rear.ClampedSamples = clampedCount;
+            }
+            else
+            {
+                cropped.Rear.ClampedSamples = isFullSlice ? Rear.ClampedSamples : 0;
+            }
+
+            var v = ComputeVelocity(SmoothedRearWheelTravelFromRepaired(repairedShock, smoother), SampleRate);
             cropped.Rear.Velocity = v;
             var (vbins, dv) = DigitizeVelocity(v, Parameters.VelocityHistStep);
             cropped.Rear.VelocityBins = vbins;

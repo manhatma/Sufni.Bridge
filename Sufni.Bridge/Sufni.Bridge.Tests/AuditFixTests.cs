@@ -706,4 +706,65 @@ public class AuditFixTests
         // Ramp interval stays flat at 50 mm.
         Assert.Equal(cum[9], cum[59], 6);
     }
+
+    [Fact]
+    public void CreateCroppedCopy_RecomputesClampedSamplesAndClearsStaleDropoutsOnSubSlice()
+    {
+        const int n = 400;
+        var linkage = CreateLinearLinkage(maxFrontStroke: 160.0, headAngle: 90.0, maxRearStroke: 64.0, leverage: 2.5);
+        var fShock = new double[n];
+        var rShock = new double[n];
+        for (var i = 0; i < 100; i++)
+        {
+            // First 100 samples sit below 0 (top-out clamps).
+            fShock[i] = -2.0;
+            rShock[i] = -1.0;
+        }
+        for (var i = 100; i < n; i++)
+        {
+            var wave = 50.0 + 30.0 * Math.Sin(2.0 * Math.PI * (i - 100) / 40.0);
+            fShock[i] = wave;
+            rShock[i] = wave / 2.5;
+        }
+
+        var full = new TelemetryData
+        {
+            SampleRate = 200,
+            FrontDropouts = 12,
+            RearDropouts = 7,
+            Linkage = linkage,
+            Front = new Suspension
+            {
+                Present = true,
+                Travel = fShock.Select(v => Math.Clamp(v, 0, 160)).ToArray(),
+                ShockTravel = fShock,
+                ClampedSamples = 100,
+                TravelPerLsb = 0.00758,
+                Strokes = new Strokes()
+            },
+            Rear = new Suspension
+            {
+                Present = true,
+                Travel = rShock.Select(v => Math.Clamp(v * 2.5, 0, 160)).ToArray(),
+                ShockTravel = rShock,
+                ClampedSamples = 100,
+                TravelPerLsb = 0.00284,
+                Strokes = new Strokes()
+            }
+        };
+
+        // Cropping out the clamped prefix must yield 0 clamped samples and 0 stale dropouts.
+        var cleanSlice = full.CreateCroppedCopy(100, n);
+        Assert.Equal(0, cleanSlice.Front.ClampedSamples);
+        Assert.Equal(0, cleanSlice.Rear.ClampedSamples);
+        Assert.Equal(0, cleanSlice.FrontDropouts);
+        Assert.Equal(0, cleanSlice.RearDropouts);
+
+        // Full-range copy keeps the dropouts and accurately recounts the 100 clamped samples.
+        var fullCopy = full.CreateCroppedCopy(0, n);
+        Assert.Equal(100, fullCopy.Front.ClampedSamples);
+        Assert.Equal(100, fullCopy.Rear.ClampedSamples);
+        Assert.Equal(12, fullCopy.FrontDropouts);
+        Assert.Equal(7, fullCopy.RearDropouts);
+    }
 }
