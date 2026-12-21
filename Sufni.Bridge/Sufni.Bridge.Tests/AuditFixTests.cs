@@ -563,4 +563,51 @@ public class AuditFixTests
         Assert.True(double.IsFinite(pitchOverlay.SegmentPairValues[0][0]));
         Assert.True(double.IsNaN(pitchOverlay.SegmentPairValues[0][2]));
     }
+
+    [Fact]
+    public void TrackOverlaySampler_CompressionAndImpact_ClampScaleAtP99WhenOutlierPresent()
+    {
+        const int startUnix = 1_700_000_000;
+        const int edgeCount = 100;
+        var startMs = (long)startUnix * 1000;
+        var timeMs = new long[edgeCount + 1];
+        var lat = new double[edgeCount + 1];
+        var lon = new double[edgeCount + 1];
+        var ele = new double[edgeCount + 1];
+        for (var i = 0; i <= edgeCount; i++)
+        {
+            timeMs[i] = startMs + i * 1000L;
+            lat[i] = 47.0 + i * 0.0001;
+            lon[i] = (i & 1) == 0 ? 11.0 : 11.0002; // zigzag to prevent colinear decimation
+            ele[i] = 500 - i;
+        }
+
+        var track = SessionTrack.FromSession(
+            new TrackPoints { TimeMs = timeMs, Lat = lat, Lon = lon, Ele = ele },
+            startUnix, durationSeconds: edgeCount);
+
+        const int sr = 10;
+        var vel = Enumerable.Repeat(800.0, edgeCount * sr).ToArray();
+        vel[50 * sr] = 14_000.0; // one extreme rock strike / glitch edge
+        var trv = Enumerable.Repeat(30.0, edgeCount * sr).ToArray();
+
+        var data = new TelemetryData
+        {
+            SampleRate = sr,
+            Linkage = CreateLinearLinkage(),
+            Front = new Suspension { Present = true, Travel = trv, Velocity = vel, Strokes = new Strokes() },
+            Rear = new Suspension { Present = true, Travel = trv, Velocity = Enumerable.Repeat(700.0, edgeCount * sr).ToArray(), Strokes = new Strokes() }
+        };
+
+        var comp = TrackOverlaySampler.Build(track, data, TrackOverlayMetric.FrontCompression)!;
+        var impact = TrackOverlaySampler.Build(track, data, TrackOverlayMetric.Impact)!;
+
+        Assert.True(comp.MaxIsClamped);
+        Assert.True(comp.Max < 2500.0, $"Expected P99-clamped scale well below outlier, got {comp.Max}");
+        Assert.Contains(14_000.0, comp.SegmentPairValues[0]);
+
+        Assert.True(impact.MaxIsClamped);
+        Assert.True(impact.Max < 2500.0);
+        Assert.Contains(14_000.0, impact.SegmentPairValues[0]);
+    }
 }

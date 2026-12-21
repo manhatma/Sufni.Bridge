@@ -168,9 +168,11 @@ public static class TrackOverlaySampler
         else if (IsCompression(metric))
         {
             // Anchor the scale at 0 so a smooth section always reads as the cold end of the
-            // colormap; the top stays the session's hardest hit.
+            // colormap, and clamp the upper bound at P99 (matching GpsSpeed) so a single extreme
+            // square-edge strike or contact-loss spike cannot squash the whole trail into blue.
             min = 0;
             if (max < 0) max = 0;
+            ClampMaxAtP99(pairValues, min, ref max, out clamped);
         }
         else if (metric is TrackOverlayMetric.GpsSpeed)
         {
@@ -178,35 +180,7 @@ public static class TrackOverlaySampler
             // stauchen die Farbskala so weit, dass die ganze Strecke einfarbig wird. Die Skala endet
             // deshalb am 99. Perzentil. Die Werte selbst bleiben unverändert, damit der Max-Marker
             // den echten Höchstwert weiter meldet; ColorFor klemmt alles darüber auf die oberste Stufe.
-            var count = 0;
-            foreach (var values in pairValues)
-            {
-                foreach (var v in values)
-                {
-                    if (double.IsFinite(v)) count++;
-                }
-            }
-
-            if (count > 0)
-            {
-                var buffer = new double[count];
-                var n = 0;
-                foreach (var values in pairValues)
-                {
-                    foreach (var v in values)
-                    {
-                        if (double.IsFinite(v))
-                            buffer[n++] = v;
-                    }
-                }
-
-                var p99 = Percentile(buffer, count, 0.99);
-                if (double.IsFinite(p99) && p99 < max && p99 > min)
-                {
-                    max = p99;
-                    clamped = true;
-                }
-            }
+            ClampMaxAtP99(pairValues, min, ref max, out clamped);
         }
 
         return new TrackOverlay
@@ -220,6 +194,39 @@ public static class TrackOverlaySampler
             MaxIsClamped = clamped,
             SegmentPairValues = pairValues
         };
+    }
+
+    private static void ClampMaxAtP99(double[][] pairValues, double min, ref double max, out bool clamped)
+    {
+        clamped = false;
+        var count = 0;
+        foreach (var values in pairValues)
+        {
+            foreach (var v in values)
+            {
+                if (double.IsFinite(v)) count++;
+            }
+        }
+
+        if (count == 0) return;
+
+        var buffer = new double[count];
+        var n = 0;
+        foreach (var values in pairValues)
+        {
+            foreach (var v in values)
+            {
+                if (double.IsFinite(v))
+                    buffer[n++] = v;
+            }
+        }
+
+        var p99 = Percentile(buffer, count, 0.99);
+        if (double.IsFinite(p99) && p99 < max && p99 > min)
+        {
+            max = p99;
+            clamped = true;
+        }
     }
 
     private static double SamplePair(
