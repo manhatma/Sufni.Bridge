@@ -297,8 +297,11 @@ public class AuditFixTests
 
         double Profile(double t, double airStart, double airEnd)
         {
-            if (t < airStart - 0.10) return 40.0 + 15.0 * Math.Sin(2.0 * Math.PI * 5.0 * t);
-            if (t < airStart) return 40.0 * (airStart - t) / 0.10;
+            if (t < airStart - 0.08) return 35.0 + 15.0 * Math.Sin(2.0 * Math.PI * 5.0 * t);
+            // Unload over takeoff lip down to top-out, with a brief 2 mm top-out bumper bounce
+            // at airStart that separates the extension stroke from the airborne hover stroke.
+            if (t < airStart - 0.02) return 35.0 * (airStart - 0.02 - t) / 0.06;
+            if (t < airStart) return 2.0 * Math.Sin(Math.PI * (t - (airStart - 0.02)) / 0.02);
             if (t <= airEnd) return 0.0;
             if (t < airEnd + 0.12) return 110.0 * (t - airEnd) / 0.12; // ~917 mm/s landing impact
             return Math.Max(30.0, 110.0 - 150.0 * (t - airEnd - 0.12));
@@ -514,7 +517,7 @@ public class AuditFixTests
         Assert.Equal(0.0, poly.Coordinates[0].X, 6);
         Assert.Equal(maxF, poly.Coordinates[^1].X, 6);
         // Step polygon X coordinates must be monotonically non-decreasing (no backward fold or bevel).
-        for (var i = 1; i < poly.Coordinates.Count; i++)
+        for (var i = 1; i < poly.Coordinates.Length; i++)
             Assert.True(poly.Coordinates[i].X >= poly.Coordinates[i - 1].X,
                 $"Polygon X moved backwards at vertex {i}: {poly.Coordinates[i - 1].X} -> {poly.Coordinates[i].X}");
     }
