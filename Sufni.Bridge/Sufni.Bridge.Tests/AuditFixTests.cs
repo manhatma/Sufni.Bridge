@@ -826,4 +826,31 @@ public class AuditFixTests
         Assert.Equal(0.0, plot.Axes.Bottom.Min, 6);
         Assert.Equal(120.0, plot.Axes.Bottom.Max, 6);
     }
+
+    [Fact]
+    public void AddAirtimeOverlays_ZoomedWindow_SkipsOffWindowAirtimes()
+    {
+        const int sr = 100;
+        const int n = 1000; // 10 s
+        var travel = Enumerable.Repeat(40.0, n).ToArray();
+        var data = new TelemetryData
+        {
+            SampleRate = sr,
+            Linkage = CreateLinearLinkage(),
+            Front = new Suspension { Present = true, Travel = travel, Velocity = new double[n], Strokes = new Strokes() },
+            Rear = new Suspension { Present = false, Strokes = new Strokes() },
+            Airtimes =
+            [
+                new Airtime { Start = 1.0, End = 1.4 }, // before window [4, 7]
+                new Airtime { Start = 5.0, End = 5.6 }, // inside window [4, 7]
+                new Airtime { Start = 8.0, End = 8.5 }  // after window [4, 7]
+            ]
+        };
+
+        var plot = new Plot();
+        new TravelTimeCombinedPlot(plot, windowStartSeconds: 4.0, windowEndSeconds: 7.0).LoadTelemetryData(data);
+
+        // Only the single in-window airtime should emit a rectangle overlay.
+        Assert.Single(plot.GetPlottables<ScottPlot.Plottables.Rectangle>());
+    }
 }

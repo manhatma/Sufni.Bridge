@@ -109,7 +109,8 @@ public class VelocityTimeCroppedPlot(Plot plot, SuspensionType type,
         var overlayDuration = hasWindow ? winEnd - winStart : maxDuration;
         if (overlayDuration > 0)
             AddAirtimeOverlays(telemetryData.Airtimes, yTop: top, yBottom: bottom,
-                maxDuration: overlayDuration, withLabels: false, fillAlpha: 0.45, minWidthPx: 3);
+                maxDuration: overlayDuration, withLabels: false, fillAlpha: 0.45, minWidthPx: 3,
+                windowStart: hasWindow ? winStart : null, windowEnd: hasWindow ? winEnd : null);
 
         static string L(string label) =>
             label.PadRight(6).Replace(' ', ' ');

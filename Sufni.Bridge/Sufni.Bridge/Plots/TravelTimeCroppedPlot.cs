@@ -118,7 +118,8 @@ public class TravelTimeCroppedPlot(Plot plot, SuspensionType type,
             // Base (unzoomed) view: prominent bands, NO labels — labels are shown only in the zoomed
             // combined view (in long sessions they otherwise overlap into an unreadable cluster).
             AddAirtimeOverlays(telemetryData.Airtimes, yTop: top, yBottom: bottom,
-                maxDuration: overlayDuration, withLabels: false, fillAlpha: 0.45, minWidthPx: 3);
+                maxDuration: overlayDuration, withLabels: false, fillAlpha: 0.45, minWidthPx: 3,
+                windowStart: hasWindow ? winStart : null, windowEnd: hasWindow ? winEnd : null);
         }
     }
 }

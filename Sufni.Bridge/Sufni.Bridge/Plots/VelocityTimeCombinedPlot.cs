@@ -88,7 +88,8 @@ public class VelocityTimeCombinedPlot(Plot plot, double? windowStartSeconds = nu
 
         // Session-global airtime bands + duration labels (this is the zoomed detail view).
         var overlayDuration = hasWindow ? winEnd - winStart : maxDuration;
-        AddAirtimeOverlays(telemetryData.Airtimes, yTop: top, yBottom: bottom, maxDuration: overlayDuration);
+        AddAirtimeOverlays(telemetryData.Airtimes, yTop: top, yBottom: bottom, maxDuration: overlayDuration,
+            windowStart: hasWindow ? winStart : null, windowEnd: hasWindow ? winEnd : null);
 
         // Compact single-colour stats box, front/rear columns, over the shown window.
         AddCombinedStatsBox(ComputeSideStats(front, localS0, localS1), ComputeSideStats(rear, localS0, localS1),

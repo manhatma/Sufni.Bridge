@@ -34,7 +34,8 @@ public class TelemetryPlot(Plot plot) : SufniPlot(plot)
     /// edge): level 0 sits 1 em above the bottom edge, further levels stack upward.
     /// </summary>
     protected void AddAirtimeOverlays(Airtime[]? airtimes, double yTop, double yBottom, double maxDuration,
-        bool withLabels = true, double fillAlpha = 0.2, double minWidthPx = 0)
+        bool withLabels = true, double fillAlpha = 0.2, double minWidthPx = 0,
+        double? windowStart = null, double? windowEnd = null)
     {
         if (airtimes is not { Length: > 0 } || maxDuration <= 0) return;
 
@@ -56,6 +57,11 @@ public class TelemetryPlot(Plot plot) : SufniPlot(plot)
 
         foreach (var airtime in airtimes.OrderBy(a => a.Start))
         {
+            // Skip airtimes completely outside the visible zoom window so they neither emit
+            // off-screen SVG elements nor push the first visible jump label up a stagger level.
+            if ((windowStart.HasValue && airtime.End <= windowStart.Value) ||
+                (windowEnd.HasValue && airtime.Start >= windowEnd.Value))
+                continue;
             var start = airtime.Start;
             var end = airtime.End;
             // Widen very short bands to a minimum on-screen width so brief jumps stay visible in the

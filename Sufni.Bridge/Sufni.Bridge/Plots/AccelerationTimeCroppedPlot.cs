@@ -130,7 +130,8 @@ public class AccelerationTimeCroppedPlot(Plot plot, SuspensionType type,
         var overlayDuration = hasWindow ? winEnd - winStart : duration;
         if (overlayDuration > 0)
             AddAirtimeOverlays(telemetryData.Airtimes, yTop: top, yBottom: bottom,
-                maxDuration: overlayDuration, withLabels: false, fillAlpha: 0.45, minWidthPx: 3);
+                maxDuration: overlayDuration, withLabels: false, fillAlpha: 0.45, minWidthPx: 3,
+                windowStart: hasWindow ? winStart : null, windowEnd: hasWindow ? winEnd : null);
 
         // Legend — upper-left corner
         var legend = Plot.Add.Text(prefix, hasWindow ? winStart : 0, top);

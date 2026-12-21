@@ -144,7 +144,8 @@ public class TravelTimeCombinedPlot(Plot plot, double? windowStartSeconds = null
         if (actualMax > 0)
         {
             var overlayDuration = hasWindow ? winEnd - winStart : maxDuration;
-            AddAirtimeOverlays(telemetryData.Airtimes, yTop: top, yBottom: bottom, maxDuration: overlayDuration);
+            AddAirtimeOverlays(telemetryData.Airtimes, yTop: top, yBottom: bottom, maxDuration: overlayDuration,
+                windowStart: hasWindow ? winStart : null, windowEnd: hasWindow ? winEnd : null);
         }
 
         static string FmtTime(double seconds)
