@@ -4029,12 +4029,45 @@ public class TelemetryData
         var maxF = Linkage?.MaxFrontTravel ?? 0;
         var maxR = Linkage?.MaxRearTravel ?? 0;
 
+        static double? MeanTravelOverActiveStrokes(double[]? values, Strokes? strokes)
+        {
+            if (values is not { Length: > 0 } || strokes is null)
+                return null;
+
+            double sum = 0;
+            var count = 0;
+            void Accumulate(Stroke[]? list)
+            {
+                if (list is null) return;
+                foreach (var stroke in list)
+                {
+                    if (stroke.End < stroke.Start || stroke.Start < 0 || stroke.End >= values.Length)
+                        continue;
+                    for (var i = stroke.Start; i <= stroke.End; i++)
+                    {
+                        sum += values[i];
+                        count++;
+                    }
+                }
+            }
+
+            // Exclude Idlings (e.g. standing off-bike at the trailhead near 0% travel) so dynamic
+            // SAG and EffectiveHeadAngle match the active-riding sample set used by PitchMeanDeg.
+            Accumulate(strokes.Compressions);
+            Accumulate(strokes.Rebounds);
+            if (count == 0)
+                Accumulate(strokes.Idlings);
+
+            return count > 0 ? sum / count : null;
+        }
+
         if (Front.Present)
         {
             var ts = CalculateDetailedTravelStatistics(SuspensionType.Front);
             if (maxF > 0)
             {
-                fSag = ts.Average / maxF * 100.0;
+                var activeMeanF = MeanTravelOverActiveStrokes(Front.Travel, Front.Strokes);
+                fSag = (activeMeanF ?? ts.Average) / maxF * 100.0;
                 fP95Pct = ts.P95 / maxF * 100.0;
             }
             fBO = ts.Bottomouts;
@@ -4048,7 +4081,8 @@ public class TelemetryData
             var ts = CalculateDetailedTravelStatistics(SuspensionType.Rear);
             if (maxR > 0)
             {
-                rSag = ts.Average / maxR * 100.0;
+                var activeMeanR = MeanTravelOverActiveStrokes(Rear.Travel, Rear.Strokes);
+                rSag = (activeMeanR ?? ts.Average) / maxR * 100.0;
                 rP95Pct = ts.P95 / maxR * 100.0;
             }
             rBO = ts.Bottomouts;
@@ -4061,7 +4095,7 @@ public class TelemetryData
             sagDiff = Math.Abs(fSag.Value - rSag.Value);
 
         // Rear damper (shock-stroke) dynamic sag: mean shock stroke ÷ max shock stroke over the
-        // same session-wide window used for rear WHEEL sag. The two differ because wheel travel is
+        // same active-riding window used for rear WHEEL sag. The two differ because wheel travel is
         // a non-linear function of shock stroke (the leverage curve), so reporting both lets the
         // rider compare shock-side sag (what spring/pressure setup targets) with wheel-side sag.
         double? damperSag = null;
@@ -4069,19 +4103,9 @@ public class TelemetryData
         var sanitizedRearShock = Rear.Present ? GetSanitizedRearShockTravel() : null;
         if (Rear.Present && sanitizedRearShock is { Length: > 0 } && maxRStroke > 0)
         {
-            double shockSum = 0;
-            var shockN = 0;
-            foreach (var stroke in Rear.Strokes.Compressions.Concat(Rear.Strokes.Rebounds).Concat(Rear.Strokes.Idlings))
-            {
-                if (stroke.End < stroke.Start || stroke.Start < 0 || stroke.End >= sanitizedRearShock.Length)
-                    continue;
-                for (var i = stroke.Start; i <= stroke.End; i++)
-                {
-                    shockSum += sanitizedRearShock[i];
-                    shockN++;
-                }
-            }
-            if (shockN > 0) damperSag = shockSum / shockN / maxRStroke * 100.0;
+            var activeMeanShock = MeanTravelOverActiveStrokes(sanitizedRearShock, Rear.Strokes);
+            if (activeMeanShock.HasValue)
+                damperSag = activeMeanShock.Value / maxRStroke * 100.0;
         }
 
         // Effective head angle under mean dynamic sag. Pitch (nose-down positive)

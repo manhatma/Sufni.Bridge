@@ -610,4 +610,53 @@ public class AuditFixTests
         Assert.True(impact.Max < 2500.0);
         Assert.Contains(14_000.0, impact.SegmentPairValues[0]);
     }
+
+    [Fact]
+    public void DynamicSag_ExcludesTrailheadIdlings_MatchingPitchMeanDegSampleSet()
+    {
+        // First 500 samples: trailhead idling off-bike at 0 mm travel.
+        // Next 500 samples: active riding around 40 mm front (25% of 160) and 48 mm rear (30% of 160).
+        var linkage = CreateLinearLinkage(maxFrontStroke: 160.0, headAngle: 90.0, maxRearStroke: 64.0, leverage: 2.5);
+        const int n = 1000;
+        var fTravel = new double[n];
+        var rTravel = new double[n];
+        var fVel = new double[n];
+        var rVel = new double[n];
+        for (var i = 500; i < n; i++)
+        {
+            fTravel[i] = 40.0;
+            rTravel[i] = 48.0;
+            fVel[i] = 200.0;
+            rVel[i] = 200.0;
+        }
+
+        var fIdle = new Stroke(0, 499, 0.5, fTravel, fVel, 160.0);
+        var fActive = new Stroke(500, 999, 0.5, fTravel, fVel, 160.0);
+        var rIdle = new Stroke(0, 499, 0.5, rTravel, rVel, 160.0);
+        var rActive = new Stroke(500, 999, 0.5, rTravel, rVel, 160.0);
+
+        var data = new TelemetryData
+        {
+            SampleRate = 1000,
+            Linkage = linkage,
+            Front = new Suspension
+            {
+                Present = true, Travel = fTravel, Velocity = fVel,
+                Strokes = new Strokes { Compressions = [fActive], Rebounds = [], Idlings = [fIdle] }
+            },
+            Rear = new Suspension
+            {
+                Present = true, Travel = rTravel, ShockTravel = rTravel.Select(w => w / 2.5).ToArray(),
+                Velocity = rVel,
+                Strokes = new Strokes { Compressions = [rActive], Rebounds = [], Idlings = [rIdle] }
+            }
+        };
+
+        var metrics = data.CalculateBalanceMetrics();
+        // Dynamic SAG must reflect active riding (25% front / 30% rear / 30% damper),
+        // not be dragged in half to 12.5% / 15% by the 500 trailhead idling samples.
+        Assert.Equal(25.0, metrics.FrontSagPct!.Value, 3);
+        Assert.Equal(30.0, metrics.RearSagPct!.Value, 3);
+        Assert.Equal(30.0, metrics.DamperSagPct!.Value, 3);
+    }
 }
