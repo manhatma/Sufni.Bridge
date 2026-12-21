@@ -767,4 +767,35 @@ public class AuditFixTests
         Assert.Equal(12, fullCopy.FrontDropouts);
         Assert.Equal(7, fullCopy.RearDropouts);
     }
+
+    [Fact]
+    public void TravelTimePlots_ProvideTopOutHeadroomAboveZeroAndWhUndershoot()
+    {
+        // Sharp step from 100 mm down to 0 mm causes order-3 WH smoother to undershoot below 0.
+        const int n = 400;
+        var travel = new double[n];
+        for (var i = 0; i < 150; i++) travel[i] = 100.0;
+        for (var i = 150; i < n; i++) travel[i] = 0.0;
+
+        var data = new TelemetryData
+        {
+            SampleRate = 860,
+            Linkage = CreateLinearLinkage(),
+            Front = new Suspension { Present = true, Travel = travel, Strokes = new Strokes() },
+            Rear = new Suspension { Present = false, Strokes = new Strokes() }
+        };
+
+        var smoothedMin = data.GetSmoothedTravel(SuspensionType.Front).Min();
+
+        var croppedPlot = new Plot();
+        new TravelTimeCroppedPlot(croppedPlot, SuspensionType.Front).LoadTelemetryData(data);
+        // Inverted Y-axis: top edge is Axes.Left.Max (smaller / negative value).
+        Assert.True(croppedPlot.Axes.Left.Max < Math.Min(0.0, smoothedMin),
+            $"Expected top limit ({croppedPlot.Axes.Left.Max}) strictly above min ({smoothedMin})");
+
+        var combinedPlot = new Plot();
+        new TravelTimeCombinedPlot(combinedPlot).LoadTelemetryData(data);
+        Assert.True(combinedPlot.Axes.Left.Max < Math.Min(0.0, smoothedMin),
+            $"Expected combined top limit ({combinedPlot.Axes.Left.Max}) strictly above min ({smoothedMin})");
+    }
 }

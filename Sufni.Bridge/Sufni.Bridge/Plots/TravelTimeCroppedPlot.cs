@@ -78,11 +78,18 @@ public class TravelTimeCroppedPlot(Plot plot, SuspensionType type,
         }
 
         double actualMax = 0;
+        double actualMin = 0;
         for (int i = s0; i < s1; i++)
+        {
             if (smoothed[i] > actualMax) actualMax = smoothed[i];
+            if (smoothed[i] < actualMin) actualMin = smoothed[i];
+        }
 
-        var bottom = actualMax > 0 ? actualMax * 1.05 : 1.0;
-        var top    = 0.0;
+        // Leave 5% headroom above 0 (and any slight WH-smoother negative undershoot at sharp
+        // top-outs), matching TravelTimeHistoryPlot so top-out curves are never clipped.
+        var pad    = actualMax > 0 ? actualMax * 0.05 : 0.05;
+        var bottom = actualMax > 0 ? actualMax + pad : 1.0;
+        var top    = Math.Min(0.0, actualMin) - pad;
         Plot.Axes.SetLimitsY(bottom: bottom, top: top);
 
         if (hasWindow)
