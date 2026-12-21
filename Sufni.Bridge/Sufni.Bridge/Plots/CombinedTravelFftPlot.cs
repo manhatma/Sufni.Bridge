@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using ScottPlot;
 using ScottPlot.TickGenerators;
+using Sufni.Bridge.Models;
 using Sufni.Bridge.Models.Telemetry;
 
 namespace Sufni.Bridge.Plots;
@@ -14,52 +15,38 @@ public enum WheelSpectrumMode
 }
 
 /// <summary>
-/// Overlaid Welch-method spectrum of Front and Rear wheel motion.
-/// Log-log axes: X = log10(frequency Hz), Y = amplitude in dB.
-/// In Travel mode the Y axis is dB re 0.01 mm; in Velocity mode it is the
-/// velocity amplitude (|v| = 2π·f·|x|) in dB re 1 mm/s. ScottPlot 5 has no
-/// native log scale; we transform the data and use a NumericManual tick
-/// generator to render decade labels back in Hz on the X axis.
-///
-/// Constructor parameters allow rendering different frequency windows from the
-/// same underlying Welch spectrum (low/full range with body-peak markers, high
-/// range without markers, etc.). Peak search is disabled when peakMaxHz <= peakMinHz.
+/// Overlaid Welch Amplitude Spectral Density (ASD) of Front and Rear wheel motion.
+/// Log-log axes: X = log10(frequency Hz), Y = ASD in dB.
+/// In Travel mode the Y axis is dB re 0.01 mm/√Hz; in Velocity mode it is velocity ASD
+/// (|v| = 2π·f·|x|) in dB re 10 mm/s/√Hz, drawn with a faint raw trace and a 1/5-octave
+/// log-Gaussian smoothed envelope on which body-resonance peaks are detected per axis.
+/// ScottPlot 5 has no native log scale; we transform X and render decade labels back in Hz.
 /// </summary>
 public class CombinedTravelFftPlot(
     Plot plot,
     double minHz = 0.1,
     double maxHz = 100.0,
-    double peakMinHz = 0.5,
-    double peakMaxHz = 5.0,
+    double peakMinHz = 0.0,
+    double peakMaxHz = 0.0,
     int segmentLength = 8192,
     bool fitYAxisToData = false,
-    double topHeadroomDb = 8.0,
+    double topHeadroomDb = 6.0,
     float lineWidth = 1.5f,
-    WheelSpectrumMode mode = WheelSpectrumMode.Travel)
+    WheelSpectrumMode mode = WheelSpectrumMode.Travel,
+    Discipline? discipline = null,
+    bool useDisciplinePeakBands = false)
     : TelemetryPlot(plot)
 {
-    private const double TravelReferenceMm = 0.01;
-    // STROKE_LENGTH_THRESHOLD from gosst/formats/psst/psst.go — the minimum
-    // stroke length (mm) counted as a real compression/rebound by the import
-    // pipeline. Used as the displacement anchor for the velocity reference.
-    private const double StrokeLengthThresholdMm = 0.5;
+    private const double TravelReferenceMmPerSqrtHz = 0.01;
+    private const double VelocityReferenceMmPerSecPerSqrtHz = 10.0;
+    private static readonly double VelocityReferenceDb = 20.0 * Math.Log10(VelocityReferenceMmPerSecPerSqrtHz);
     private const double FloorDb = -40.0;
     private const double AxisBottomDb = 0.0;
     private const double MinTopDb = 60.0;
 
-    // Velocity reference: the velocity amplitude of a sinusoidal stroke at the
-    // geometric center of the analysis band whose displacement amplitude equals
-    // STROKE_LENGTH_THRESHOLD. So 0 dB corresponds to "spectral component
-    // equivalent to a just-detectable stroke at the band's log-midpoint" —
-    // band-aware and tied to the data-processing detection threshold.
-    private double VelocityReferenceMmPerSec =>
-        StrokeLengthThresholdMm * 2.0 * Math.PI * Math.Sqrt(minHz * maxHz);
-
-    // Peak markers, vertical guidelines and rotated labels are part of the
-    // velocity-spectrum interpretation (peak detection runs in the velocity
-    // domain). The travel plot is purely a curve — no markers.
+    // Peak markers, vertical guidelines and rotated labels belong to the velocity-spectrum view.
     private bool PeakMarkersEnabled =>
-        peakMaxHz > peakMinHz && mode == WheelSpectrumMode.Velocity;
+        mode == WheelSpectrumMode.Velocity && (useDisciplinePeakBands || peakMaxHz > peakMinHz);
 
     // Peaks collected during AddSpectrum and labelled at the bottom of the plot
     // after axis limits are known.
@@ -76,8 +63,8 @@ public class CombinedTravelFftPlot(
         Plot.Layout.Fixed(new PixelPadding(55, 14, 50, 40));
         Plot.Axes.Bottom.Label.Text = "Frequency (Hz)";
         Plot.Axes.Left.Label.Text = mode == WheelSpectrumMode.Velocity
-            ? string.Format(CultureInfo.InvariantCulture, "Velocity (dB re {0:0} mm/s)", VelocityReferenceMmPerSec)
-            : "Amplitude (dB re 0.01 mm)";
+            ? "Velocity (dB re 10 mm/s/√Hz)"
+            : "Amplitude (dB re 0.01 mm/√Hz)";
 
         // SufniPlot hides minor ticks globally; for log X they're the visual cue
         // that the spacing between decades is logarithmic. Re-enable them on
@@ -93,19 +80,22 @@ public class CombinedTravelFftPlot(
         Plot.Grid.MinorLineColor = Color.FromHex("#2E3438");
         Plot.Grid.MinorLineWidth = 1;
 
-        var sampleRate = telemetryData.SampleRate;
         double yMaxDb = FloorDb, yMinDb = double.PositiveInfinity;
         var drewAny = false;
 
         if (telemetryData.Front.Present && telemetryData.Front.Travel is { Length: >= 64 })
         {
-            var (lo, hi) = AddSpectrum(telemetryData.GetTravelSpectrum(SuspensionType.Front, segmentLength), FrontColor);
+            var (lo, hi) = AddSpectrum(
+                telemetryData.GetTravelSpectrum(SuspensionType.Front, segmentLength),
+                SuspensionType.Front, FrontColor);
             yMaxDb = Math.Max(yMaxDb, hi); yMinDb = Math.Min(yMinDb, lo);
             drewAny = true;
         }
         if (telemetryData.Rear.Present && telemetryData.Rear.Travel is { Length: >= 64 })
         {
-            var (lo, hi) = AddSpectrum(telemetryData.GetTravelSpectrum(SuspensionType.Rear, segmentLength), RearColor);
+            var (lo, hi) = AddSpectrum(
+                telemetryData.GetTravelSpectrum(SuspensionType.Rear, segmentLength),
+                SuspensionType.Rear, RearColor);
             yMaxDb = Math.Max(yMaxDb, hi); yMinDb = Math.Min(yMinDb, lo);
             drewAny = true;
         }
@@ -116,8 +106,6 @@ public class CombinedTravelFftPlot(
         var xRight = Math.Log10(maxHz);
 
         double yBottom, yTop;
-        // Velocity plots use 5-dB ticks (range is naturally compressed once the
-        // reference is in mm/s rather than 0.1 mm/s); travel plots use 10-dB.
         double tickStep = mode == WheelSpectrumMode.Velocity ? 5.0 : 10.0;
         if (fitYAxisToData)
         {
@@ -183,22 +171,23 @@ public class CombinedTravelFftPlot(
     private string FormatFrequencyRange() => string.Format(
         CultureInfo.InvariantCulture, "{0:0.##}–{1:0.##} Hz", minHz, maxHz);
 
-    /// <returns>(yMinDb, yMaxDbForScaling) of the data drawn within the visible
-    /// X range. yMin scans the full visible range; yMax scans only the peak
-    /// search band [peakMinHz, peakMaxHz] when peak markers are enabled (i.e. the
-    /// velocity plot) — high-frequency noise outside the body-resonance band
-    /// otherwise drives the upper axis bound and wastes vertical real estate.
-    /// When peak markers are disabled (travel plot), yMax scans the full range.</returns>
-    private (double, double) AddSpectrum(TravelSpectrum spec, Color color)
+    /// <returns>(yMinDb, yMaxDb) across the entire visible [minHz, maxHz] X range. In Velocity
+    /// mode the bounds track the 1/5-octave smoothed envelope (plus any peak marker) so neither
+    /// 5–10 Hz content clips off the top nor isolated single-bin notches stretch the bottom.</returns>
+    private (double, double) AddSpectrum(TravelSpectrum spec, SuspensionType side, Color color)
     {
-        // The spectrum comes from the TelemetryData memo (shared with the sibling FFT plot at
-        // the same segment length and with the resonance metrics) instead of a fresh Welch run.
         if (spec.Frequencies.Length == 0) return (FloorDb, FloorDb);
 
         var xs = new List<double>(spec.Frequencies.Length);
-        var ys = new List<double>(spec.Frequencies.Length);
+        var rawYs = new List<double>(spec.Frequencies.Length);
+        var smoothYs = mode == WheelSpectrumMode.Velocity
+            ? new List<double>(spec.Frequencies.Length)
+            : null;
+        var smoothedRawDb = mode == WheelSpectrumMode.Velocity
+            ? TelemetryData.SmoothVelocitySpectrumDb(spec, Math.Max(0.3, minHz * 0.4), Math.Max(15.0, maxHz * 1.6))
+            : null;
+
         double yMax = FloorDb, yMin = double.PositiveInfinity;
-        bool scaleToPeakBand = PeakMarkersEnabled;
 
         // Skip DC bin (k=0); restrict to display range.
         for (var i = 1; i < spec.Frequencies.Length; i++)
@@ -212,50 +201,73 @@ public class CombinedTravelFftPlot(
                 ? amp * 2.0 * Math.PI * f
                 : amp;
             double reference = mode == WheelSpectrumMode.Velocity
-                ? VelocityReferenceMmPerSec
-                : TravelReferenceMm;
+                ? VelocityReferenceMmPerSecPerSqrtHz
+                : TravelReferenceMmPerSqrtHz;
             var db = value > 0 ? 20.0 * Math.Log10(value / reference) : FloorDb;
             if (db < FloorDb) db = FloorDb;
-            if (db < yMin) yMin = db;
-            // Limit yMax to the peak-search band so out-of-band noise spikes
-            // don't inflate the axis; on the travel plot (no peak markers) the
-            // full visible range is used.
-            if (!scaleToPeakBand || (f >= peakMinHz && f <= peakMaxHz))
-            {
-                if (db > yMax) yMax = db;
-            }
 
             xs.Add(Math.Log10(f));
-            ys.Add(db);
+            rawYs.Add(db);
+
+            if (smoothedRawDb is not null)
+            {
+                var smDb = Math.Max(smoothedRawDb[i] - VelocityReferenceDb, FloorDb);
+                smoothYs!.Add(smDb);
+                if (smDb < yMin) yMin = smDb;
+                if (smDb > yMax) yMax = smDb;
+            }
+            else
+            {
+                if (db < yMin) yMin = db;
+                if (db > yMax) yMax = db;
+            }
         }
 
         if (xs.Count == 0) return (FloorDb, FloorDb);
 
-        var line = Plot.Add.Scatter(xs.ToArray(), ys.ToArray());
-        line.Color = color;
-        line.MarkerStyle.IsVisible = false;
-        line.LineStyle.Width = lineWidth;
-        line.LineStyle.Pattern = LinePattern.Solid;
+        var xArr = xs.ToArray();
+        if (smoothYs is not null)
+        {
+            // Faint raw trace behind the crisp smoothed envelope (mirrors PitchBalancePlot), so
+            // both true bin-level spectral detail and the smoothed peak crest stay legible.
+            var rawLine = Plot.Add.Scatter(xArr, rawYs.ToArray());
+            rawLine.Color = color.WithAlpha(75);
+            rawLine.MarkerStyle.IsVisible = false;
+            rawLine.LineStyle.Width = 0.9f;
+            rawLine.LineStyle.Pattern = LinePattern.Solid;
+
+            var smoothLine = Plot.Add.Scatter(xArr, smoothYs.ToArray());
+            smoothLine.Color = color;
+            smoothLine.MarkerStyle.IsVisible = false;
+            smoothLine.LineStyle.Width = Math.Max(lineWidth, 1.6f);
+            smoothLine.LineStyle.Pattern = LinePattern.Solid;
+        }
+        else
+        {
+            var line = Plot.Add.Scatter(xArr, rawYs.ToArray());
+            line.Color = color;
+            line.MarkerStyle.IsVisible = false;
+            line.LineStyle.Width = lineWidth;
+            line.LineStyle.Pattern = LinePattern.Solid;
+        }
 
         if (!PeakMarkersEnabled) return (yMin, yMax);
 
-        var (peakF, peakA) = TelemetryData.FindDominantPeak(spec, peakMinHz, peakMaxHz);
+        var (axisPeakMin, axisPeakMax) = useDisciplinePeakBands
+            ? TelemetryData.BodyResonancePeakBandFor(discipline, side)
+            : (peakMinHz, peakMaxHz);
+        var (peakF, peakA) = TelemetryData.FindDominantPeak(spec, axisPeakMin, axisPeakMax);
         if (!double.IsNaN(peakF) && peakA > 0)
         {
             var peakX = Math.Log10(peakF);
-            // Marker sits on the curve we drew (Travel or Velocity).
-            double peakValue = mode == WheelSpectrumMode.Velocity
-                ? peakA * 2.0 * Math.PI * peakF
-                : peakA;
-            double peakRef = mode == WheelSpectrumMode.Velocity
-                ? VelocityReferenceMmPerSec
-                : TravelReferenceMm;
-            var peakY = Math.Max(20.0 * Math.Log10(peakValue / peakRef), FloorDb);
+            double peakValue = peakA * 2.0 * Math.PI * peakF;
+            var peakY = Math.Max(20.0 * Math.Log10(peakValue / VelocityReferenceMmPerSecPerSqrtHz), FloorDb);
+            if (peakY > yMax) yMax = peakY;
 
             var marker = Plot.Add.Marker(peakX, peakY);
             marker.MarkerShape = MarkerShape.OpenCircle;
             marker.MarkerSize = 8;
-            marker.MarkerLineWidth = 1.5f;
+            marker.MarkerLineWidth = 1.6f;
             marker.Color = color;
 
             // Vertical guideline through the peak, full plot height, dashed and thin.

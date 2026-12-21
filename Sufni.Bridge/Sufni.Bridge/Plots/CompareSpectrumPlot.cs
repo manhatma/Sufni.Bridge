@@ -10,37 +10,34 @@ namespace Sufni.Bridge.Plots;
 
 /// <summary>
 /// Compare-mode counterpart to <see cref="CombinedTravelFftPlot"/>: overlays the
-/// Welch spectrum of one suspension axis (Front OR Rear) across multiple
-/// sessions on the same log-log axes. Each session uses its own colour.
-/// In Velocity mode, body-resonance peak markers + frequency labels are drawn
-/// per session so peak shifts between sessions are immediately visible.
+/// Welch Amplitude Spectral Density (ASD) of one suspension axis (Front OR Rear)
+/// across multiple sessions on the same log-log axes. True ASD scaling keeps runs
+/// of different lengths and sample rates directly comparable. In Velocity mode,
+/// curves are 1/5-octave smoothed and per-axis body-resonance peak markers are
+/// drawn per session with 3-level label stacking.
 /// </summary>
 public class CompareSpectrumPlot(
     Plot plot,
     SuspensionType type,
     double minHz = 1.0,
     double maxHz = 10.0,
-    double peakMinHz = 1.3,
-    double peakMaxHz = 4.5,
+    double peakMinHz = 0.0,
+    double peakMaxHz = 0.0,
     int segmentLength = 8192,
-    double topHeadroomDb = 2.0,
+    double topHeadroomDb = 6.0,
     float lineWidth = 1.5f,
     WheelSpectrumMode mode = WheelSpectrumMode.Travel,
-    IReadOnlyDictionary<TelemetryData, Discipline?>? disciplines = null)
+    IReadOnlyDictionary<TelemetryData, Discipline?>? disciplines = null,
+    bool useDisciplinePeakBands = true)
     : SufniPlot(plot)
 {
-    private const double TravelReferenceMm = 0.01;
-    private const double StrokeLengthThresholdMm = 0.5;
+    private const double TravelReferenceMmPerSqrtHz = 0.01;
+    private const double VelocityReferenceMmPerSecPerSqrtHz = 10.0;
+    private static readonly double VelocityReferenceDb = 20.0 * Math.Log10(VelocityReferenceMmPerSecPerSqrtHz);
     private const double FloorDb = -40.0;
 
-    // See CombinedTravelFftPlot for the rationale: 0 dB corresponds to the
-    // velocity amplitude of a sinusoidal stroke at the band's geometric centre
-    // whose displacement equals STROKE_LENGTH_THRESHOLD.
-    private double VelocityReferenceMmPerSec =>
-        StrokeLengthThresholdMm * 2.0 * Math.PI * Math.Sqrt(minHz * maxHz);
-
     private bool PeakMarkersEnabled =>
-        peakMaxHz > peakMinHz && mode == WheelSpectrumMode.Velocity;
+        mode == WheelSpectrumMode.Velocity && (useDisciplinePeakBands || peakMaxHz > peakMinHz);
 
     // Peaks collected during AddSpectrum and labelled at the bottom of the plot
     // after axis limits are known.
@@ -56,8 +53,8 @@ public class CompareSpectrumPlot(
         Plot.Layout.Fixed(new PixelPadding(55, 14, 50, 40));
         Plot.Axes.Bottom.Label.Text = "Frequency (Hz)";
         Plot.Axes.Left.Label.Text = mode == WheelSpectrumMode.Velocity
-            ? string.Format(CultureInfo.InvariantCulture, "Velocity (dB re {0:0} mm/s)", VelocityReferenceMmPerSec)
-            : "Amplitude (dB re 0.01 mm)";
+            ? "Velocity (dB re 10 mm/s/√Hz)"
+            : "Amplitude (dB re 0.01 mm/√Hz)";
 
         // SufniPlot hides minor ticks globally; re-enable on the bottom axis
         // only — they're the visual cue for log decade subdivisions.
@@ -77,11 +74,12 @@ public class CompareSpectrumPlot(
         {
             var suspension = type == SuspensionType.Front ? data.Front : data.Rear;
             if (!suspension.Present || suspension.Travel is not { Length: >= 64 }) continue;
-            var peakBand = disciplines is not null && disciplines.TryGetValue(data, out var discipline)
-                ? TelemetryData.BodyResonancePeakBandFor(discipline)
+            Discipline? discipline = null;
+            if (disciplines is not null) disciplines.TryGetValue(data, out discipline);
+            var peakBand = useDisciplinePeakBands
+                ? TelemetryData.BodyResonancePeakBandFor(discipline, type)
                 : (peakMinHz, peakMaxHz);
-            var (lo, hi) = AddSpectrum(data, color,
-                peakBand.Item1, peakBand.Item2);
+            var (lo, hi) = AddSpectrum(data, color, peakBand.Item1, peakBand.Item2);
             yMaxDb = Math.Max(yMaxDb, hi); yMinDb = Math.Min(yMinDb, lo);
             drewAny = true;
         }
@@ -91,8 +89,6 @@ public class CompareSpectrumPlot(
         var xLeft = Math.Log10(minHz);
         var xRight = Math.Log10(maxHz);
 
-        // Velocity plots use 5-dB ticks (range is naturally compressed once the
-        // reference is in mm/s rather than 0.1 mm/s); travel plots use 10-dB.
         double tickStep = mode == WheelSpectrumMode.Velocity ? 5.0 : 10.0;
         double yBottom = Math.Floor(yMinDb / tickStep) * tickStep;
         double yTop = yMaxDb + topHeadroomDb;
@@ -117,8 +113,10 @@ public class CompareSpectrumPlot(
 
         var xs = new List<double>(spec.Frequencies.Length);
         var ys = new List<double>(spec.Frequencies.Length);
+        var smoothedRawDb = mode == WheelSpectrumMode.Velocity
+            ? TelemetryData.SmoothVelocitySpectrumDb(spec, Math.Max(0.3, minHz * 0.4), Math.Max(15.0, maxHz * 1.6))
+            : null;
         double yMax = FloorDb, yMin = double.PositiveInfinity;
-        bool scaleToPeakBand = PeakMarkersEnabled;
 
         for (var i = 1; i < spec.Frequencies.Length; i++)
         {
@@ -126,22 +124,20 @@ public class CompareSpectrumPlot(
             if (f < minHz) continue;
             if (f > maxHz) break;
 
-            var amp = spec.Amplitudes[i];
-            double value = mode == WheelSpectrumMode.Velocity
-                ? amp * 2.0 * Math.PI * f
-                : amp;
-            double reference = mode == WheelSpectrumMode.Velocity
-                ? VelocityReferenceMmPerSec
-                : TravelReferenceMm;
-            var db = value > 0 ? 20.0 * Math.Log10(value / reference) : FloorDb;
-            if (db < FloorDb) db = FloorDb;
-            if (db < yMin) yMin = db;
-            // Restrict yMax to the peak-search band on velocity plots so that
-            // out-of-band noise doesn't inflate the upper axis bound.
-            if (!scaleToPeakBand || (f >= sessionPeakMinHz && f <= sessionPeakMaxHz))
+            double db;
+            if (smoothedRawDb is not null)
             {
-                if (db > yMax) yMax = db;
+                db = Math.Max(smoothedRawDb[i] - VelocityReferenceDb, FloorDb);
             }
+            else
+            {
+                var amp = spec.Amplitudes[i];
+                db = amp > 0 ? 20.0 * Math.Log10(amp / TravelReferenceMmPerSqrtHz) : FloorDb;
+                if (db < FloorDb) db = FloorDb;
+            }
+
+            if (db < yMin) yMin = db;
+            if (db > yMax) yMax = db;
 
             xs.Add(Math.Log10(f));
             ys.Add(db);
@@ -152,7 +148,7 @@ public class CompareSpectrumPlot(
         var line = Plot.Add.Scatter(xs.ToArray(), ys.ToArray());
         line.Color = color;
         line.MarkerStyle.IsVisible = false;
-        line.LineStyle.Width = lineWidth;
+        line.LineStyle.Width = mode == WheelSpectrumMode.Velocity ? Math.Max(lineWidth, 1.6f) : lineWidth;
         line.LineStyle.Pattern = LinePattern.Solid;
 
         if (!PeakMarkersEnabled) return (yMin, yMax);
@@ -162,12 +158,13 @@ public class CompareSpectrumPlot(
         {
             var peakX = Math.Log10(peakF);
             double peakValue = peakA * 2.0 * Math.PI * peakF;
-            var peakY = Math.Max(20.0 * Math.Log10(peakValue / VelocityReferenceMmPerSec), FloorDb);
+            var peakY = Math.Max(20.0 * Math.Log10(peakValue / VelocityReferenceMmPerSecPerSqrtHz), FloorDb);
+            if (peakY > yMax) yMax = peakY;
 
             var marker = Plot.Add.Marker(peakX, peakY);
             marker.MarkerShape = MarkerShape.OpenCircle;
             marker.MarkerSize = 8;
-            marker.MarkerLineWidth = 1.5f;
+            marker.MarkerLineWidth = 1.6f;
             marker.Color = color;
 
             var vline = Plot.Add.VerticalLine(peakX);
@@ -187,14 +184,23 @@ public class CompareSpectrumPlot(
         double span = yTop - yBottom;
         _peaks.Sort((a, b) => a.LogX.CompareTo(b.LogX));
         double? prevLogX = null;
-        bool prevWasOffset = false;
+        int stackLevel = 0;
         foreach (var p in _peaks)
         {
-            // Stack overlapping labels so they sit at different heights.
-            bool overlaps = prevLogX.HasValue && Math.Abs(p.LogX - prevLogX.Value) < 0.05;
-            bool stack = overlaps && !prevWasOffset;
+            // Three vertical tiers prevent collisions even when all 3 compared sessions share
+            // closely spaced body-resonance peaks.
+            if (prevLogX.HasValue && Math.Abs(p.LogX - prevLogX.Value) < 0.06)
+                stackLevel = (stackLevel + 1) % 3;
+            else
+                stackLevel = 0;
 
-            double y = yBottom + span * (stack ? 0.30 : 0.04);
+            double yFrac = stackLevel switch
+            {
+                1 => 0.28,
+                2 => 0.52,
+                _ => 0.04,
+            };
+            double y = yBottom + span * yFrac;
 
             var label = Plot.Add.Text(string.Format(CultureInfo.InvariantCulture, "{0:0.00} Hz", p.F), p.LogX, y);
             label.LabelFontColor = p.Color;
@@ -204,7 +210,6 @@ public class CompareSpectrumPlot(
             label.LabelOffsetX = -9;
             label.LabelOffsetY = -16;
             prevLogX = p.LogX;
-            prevWasOffset = stack;
         }
     }
 

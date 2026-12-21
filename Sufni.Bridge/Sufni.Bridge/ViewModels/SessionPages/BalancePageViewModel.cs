@@ -95,8 +95,8 @@ public partial class BalanceMetricsViewModel : ObservableObject
     public BalanceMetricRow CompMsd       { get; } = new() { Label = "MSD Compression",  Target = "≈ 0" };
     public BalanceMetricRow RebMsd        { get; } = new() { Label = "MSD Rebound",      Target = "−10..0 %", Key = "RebMsd", IsEditable = true, HasRange = true };
     // Defaults are Enduro; updated from TelemetryData's shared discipline table when Apply runs.
-    public BalanceMetricRow FrontFreq     { get; } = new() { Label = "Front Eigenfreq.", Target = "2.7–3.2 Hz" };
-    public BalanceMetricRow RearFreq      { get; } = new() { Label = "Rear Eigenfreq.",  Target = "2.1–2.4 Hz" };
+    public BalanceMetricRow FrontFreq     { get; } = new() { Label = "Front Eigenfreq.", Target = "2.4–2.9 Hz" };
+    public BalanceMetricRow RearFreq      { get; } = new() { Label = "Rear Eigenfreq.",  Target = "2.1–2.6 Hz" };
     public BalanceMetricRow FreqDiff      { get; } = new() { Label = "Frequency-Diff |F−R|", Target = "≤ 0.4 Hz" };
     public BalanceMetricRow PeakAmpRatio  { get; } = new() { Label = "Peak Amp F/R",     Target = "−0.05 … +0.05" };
 
@@ -284,7 +284,9 @@ public partial class BalanceMetricsViewModel : ObservableObject
                 GoutSymmetry.Value = string.Format(CultureInfo.InvariantCulture,
                     "{0:0} % (N={1})", ga, m.GoutEventCount ?? 0);
         }
-        SetAntiPhaseEnergy(PitchModeEnergy, m.PitchModeEnergyFraction);
+        var lowCoherenceConfidence =
+            m.CoherenceNoiseLevel is { } cohNoise && cohNoise > TelemetryData.CoherenceReliabilityFloor;
+        SetAntiPhaseEnergy(PitchModeEnergy, m.PitchModeEnergyFraction, m.ModalDeLagged, lowCoherenceConfidence);
         SetCount(FrontBO, m.FrontBottomouts);
         SetCount(RearBO,  m.RearBottomouts);
         // Michelson index (F-R)/(F+R): bands derived from old ratio bands 0.85–1.15 (good)
@@ -325,10 +327,10 @@ public partial class BalanceMetricsViewModel : ObservableObject
         MidCoherence.Label   = $"Coherence ({fSplitStr}–10.0 Hz)";
         WheelCoherence.Label = "Coherence (10.0–25.0 Hz)";
         HighCoherence.Label  = "Coherence (25.0–50.0 Hz)";
-        SetCoherence(LowCoherence,   m.LowCoherence,   higherIsBetter: true);
-        SetCoherence(MidCoherence,   m.MidCoherence,   higherIsBetter: false);
-        SetCoherence(WheelCoherence, m.WheelCoherence, higherIsBetter: false);
-        SetCoherence(HighCoherence,  m.HighCoherence,  higherIsBetter: false, goodCutoff: 0.1);
+        SetCoherence(LowCoherence,   m.LowCoherence,   higherIsBetter: true,  lowConfidence: lowCoherenceConfidence);
+        SetCoherence(MidCoherence,   m.MidCoherence,   higherIsBetter: false, lowConfidence: lowCoherenceConfidence);
+        SetCoherence(WheelCoherence, m.WheelCoherence, higherIsBetter: false, lowConfidence: lowCoherenceConfidence);
+        SetCoherence(HighCoherence,  m.HighCoherence,  higherIsBetter: false, lowConfidence: lowCoherenceConfidence, goodCutoff: 0.1);
     }
 
     private static void SetEnergyRatioDb(BalanceMetricRow row, double? value)
@@ -341,9 +343,16 @@ public partial class BalanceMetricsViewModel : ObservableObject
             :                     BalanceStatus.Critical;
     }
 
-    private static void SetCoherence(BalanceMetricRow row, double? value, bool higherIsBetter, double? goodCutoff = null)
+    private static void SetCoherence(BalanceMetricRow row, double? value, bool higherIsBetter,
+        bool lowConfidence = false, double? goodCutoff = null)
     {
         if (!value.HasValue) { row.Value = "—"; row.Status = BalanceStatus.Unknown; return; }
+        if (lowConfidence)
+        {
+            row.Value = string.Format(CultureInfo.InvariantCulture, "{0:0.00} (short)", value.Value);
+            row.Status = BalanceStatus.Unknown;
+            return;
+        }
         row.Value = string.Format(CultureInfo.InvariantCulture, "{0:0.00}", value.Value);
         // Acceptable extends ±0.2 from the "good" cutoff. Tiny epsilon keeps a value that
         // matches the cutoff at two-decimal display precision (e.g. 0.10) on the Good side
@@ -487,10 +496,18 @@ public partial class BalanceMetricsViewModel : ObservableObject
             :                   BalanceStatus.Critical;
     }
 
-    private static void SetAntiPhaseEnergy(BalanceMetricRow row, double? value)
+    private static void SetAntiPhaseEnergy(BalanceMetricRow row, double? value,
+        bool? deLagged = null, bool lowConfidence = false)
     {
         if (!value.HasValue) { row.Value = "—"; row.Status = BalanceStatus.Unknown; return; }
-        row.Value = string.Format(CultureInfo.InvariantCulture, "{0:0.00}", value.Value);
+        var prefix = deLagged == false ? "≤ " : "";
+        var suffix = lowConfidence ? " (short)" : "";
+        row.Value = string.Format(CultureInfo.InvariantCulture, "{0}{1:0.00}{2}", prefix, value.Value, suffix);
+        if (lowConfidence)
+        {
+            row.Status = BalanceStatus.Unknown;
+            return;
+        }
         var v = value.Value;
         row.Status = v <= 0.10 ? BalanceStatus.Good
             : v <= 0.15        ? BalanceStatus.Acceptable

@@ -156,7 +156,9 @@ public record BalanceMetrics(
     double? FrontReboundCompressionP95Ratio = null,
     double? RearReboundCompressionP95Ratio = null,
     double? FrontTravelP95MedianRatio = null,
-    double? RearTravelP95MedianRatio = null);
+    double? RearTravelP95MedianRatio = null,
+    double? CoherenceNoiseLevel = null, // 95 % uncorrelated γ² floor (Kish-Welch n_d)
+    bool? ModalDeLagged = null);        // true when τ was determinable for the modal split
 
 [MessagePackObject(keyAsPropertyName: true)]
 public class TelemetryData
@@ -2426,33 +2428,99 @@ public class TelemetryData
 
     #region Spectrum / balance metrics
 
-    // Welch's method: periodic Hann window (the DFT-even form standard for spectral estimation),
-    // 50% overlap, averaged across segments.
-    // Returns (frequencies in Hz, single-sided amplitude in mm). Empty arrays if signal is too short.
+    private const int AutoSpectrumTargetSegments = 8;
+    // Exclude nearly-silent trailhead/standing segments (< 0.5 % of peak segment variance,
+    // i.e. RMS < 7 % of peak riding RMS) so idle stretches don't dilute Welch ASD levels in
+    // Compare mode. Dimensionless and relative, so low-amplitude synthetic signals still pass.
+    private const double AutoSpectrumActiveVarianceFrac = 0.005;
+
+    internal static int ResolveAutoSpectrumSegmentLength(int n, int sampleRate, int maxSegLen = 8192)
+    {
+        if (n < 64 || sampleRate <= 0 || maxSegLen < 64) return 0;
+
+        // Snap maxSegLen down to a power of two so Fourier.Forward always uses radix-2 FFT.
+        int segLen = 64;
+        while (segLen * 2 <= maxSegLen) segLen *= 2;
+
+        // Cap segment duration (~10.5 s) so lower sample rates don't get 40 s segments.
+        while (segLen >= 128 && (double)segLen / sampleRate > CrossSpectrumMaxDurationSec)
+            segLen /= 2;
+
+        // Minimum preferred duration (~2 s ⇒ Δf ≤ 0.5 Hz) to resolve the body resonance band.
+        int minPreferred = 64;
+        while (minPreferred < segLen && (double)minPreferred / sampleRate < CrossSpectrumMinPreferredDurationSec)
+            minPreferred *= 2;
+        if (minPreferred > segLen) minPreferred = segLen;
+
+        static int SegmentCount(int len, int sl)
+        {
+            int step = sl / 2;
+            return len >= sl && step > 0 ? (len - sl) / step + 1 : 0;
+        }
+
+        // Trade excess resolution for averaging until ≥ 8 half-overlapping segments fit.
+        while (segLen > minPreferred && SegmentCount(n, segLen) < AutoSpectrumTargetSegments)
+            segLen /= 2;
+
+        // On very short signals keep halving down to 64 until ≥ 2 segments fit (or 1 if 64..95).
+        while (segLen >= 128 && segLen + segLen / 2 > n)
+            segLen /= 2;
+        if (segLen > n) return 0;
+        return segLen;
+    }
+
+    // Welch's method: periodic Hann window (DFT-even), 50% overlap, averaged across active
+    // segments with true Amplitude Spectral Density (ASD) scaling 2/(fs·Σw²), returning
+    // (frequencies in Hz, single-sided ASD in mm/√Hz). True ASD scaling is invariant to segment
+    // length and sample rate — eliminating the +3 dB discontinuity at 10 Hz between the 1–10 Hz
+    // (8192) and 10–100 Hz (4096) plots and making Compare spectra directly comparable across
+    // different crop lengths and sample rates. Empty arrays if signal is too short.
     public static TravelSpectrum ComputeWelchSpectrum(double[] signal, int sampleRate, int segLen = 8192)
     {
         if (signal == null || sampleRate <= 0) return new TravelSpectrum([], []);
 
         int n = signal.Length;
-        if (segLen > n) segLen = n;
-        if ((segLen & 1) != 0) segLen--;
+        segLen = ResolveAutoSpectrumSegmentLength(n, sampleRate, segLen);
         if (segLen < 64) return new TravelSpectrum([], []);
 
         var window = Window.HannPeriodic(segLen);
-        double winSum = 0;
-        for (int i = 0; i < segLen; i++) winSum += window[i];
+        double winSumSq = 0;
+        for (int i = 0; i < segLen; i++) winSumSq += window[i] * window[i];
 
         int step = segLen / 2;
         int bins = segLen / 2;
-        var avgPower = new double[bins];
-        int segCount = 0;
-        var buffer = new Complex[segLen];
+        int totalSegs = (n - segLen) / step + 1;
+        var segMeans = new double[totalSegs];
+        var segVars = new double[totalSegs];
+        double maxVar = 0;
 
-        for (int start = 0; start + segLen <= n; start += step)
+        for (int m = 0, start = 0; m < totalSegs; m++, start += step)
         {
             double mean = 0;
             for (int i = 0; i < segLen; i++) mean += signal[start + i];
             mean /= segLen;
+            segMeans[m] = mean;
+
+            double v = 0;
+            for (int i = 0; i < segLen; i++)
+            {
+                double d = signal[start + i] - mean;
+                v += d * d;
+            }
+            v /= segLen;
+            segVars[m] = v;
+            if (v > maxVar) maxVar = v;
+        }
+
+        double varFloor = maxVar > 1e-18 ? AutoSpectrumActiveVarianceFrac * maxVar : 0.0;
+        var avgPower = new double[bins];
+        int segCount = 0;
+        var buffer = new Complex[segLen];
+
+        for (int m = 0, start = 0; m < totalSegs; m++, start += step)
+        {
+            if (maxVar > 1e-18 && segVars[m] < varFloor) continue;
+            double mean = segMeans[m];
 
             for (int i = 0; i < segLen; i++)
                 buffer[i] = new Complex((signal[start + i] - mean) * window[i], 0);
@@ -2461,15 +2529,15 @@ public class TelemetryData
 
             for (int k = 0; k < bins; k++)
             {
-                var m = buffer[k].Magnitude;
-                avgPower[k] += m * m;
+                double re = buffer[k].Real, im = buffer[k].Imaginary;
+                avgPower[k] += re * re + im * im;
             }
             segCount++;
         }
 
         if (segCount == 0) return new TravelSpectrum([], []);
 
-        double powerScale = 2.0 / (winSum * winSum);
+        double powerScale = 2.0 / (sampleRate * winSumSq);
         double dF = (double)sampleRate / segLen;
 
         var freqs = new double[bins];
@@ -2477,10 +2545,53 @@ public class TelemetryData
         for (int k = 0; k < bins; k++)
         {
             freqs[k] = k * dF;
-            var power = (avgPower[k] / segCount) * powerScale;
-            amps[k] = Math.Sqrt(power);
+            var psd = (avgPower[k] / segCount) * powerScale;
+            amps[k] = Math.Sqrt(psd);
         }
         return new TravelSpectrum(freqs, amps);
+    }
+
+    private const int CrossSpectrumTargetSegments = 12;
+    private const double CrossSpectrumMaxDurationSec = 10.5;
+    private const double CrossSpectrumMinPreferredDurationSec = 2.0;
+
+    internal static int ResolveCrossSpectrumSegmentLength(int n, int sampleRate, int maxSegLen = 8192)
+    {
+        if (n <= 0 || sampleRate <= 0 || maxSegLen < 64) return 0;
+
+        int segLen = maxSegLen;
+        // Cap segment duration so lower sample rates (e.g. 200 Hz) don't get 40 s segments.
+        while (segLen >= 128 && (double)segLen / sampleRate > CrossSpectrumMaxDurationSec)
+            segLen /= 2;
+
+        // Minimum preferred segment length (~2 s ⇒ Δf ≤ 0.5 Hz) so the narrowest body band
+        // [1.0, 1.6] Hz (DH) always retains at least one interior frequency bin.
+        int minPreferred = 64;
+        while (minPreferred < segLen && (double)minPreferred / sampleRate < CrossSpectrumMinPreferredDurationSec)
+            minPreferred *= 2;
+        if (minPreferred > segLen) minPreferred = segLen;
+
+        static int SegmentCount(int len, int sl)
+        {
+            int step = sl / 2;
+            return len >= sl && step > 0 ? (len - sl) / step + 1 : 0;
+        }
+
+        // Trade excess frequency resolution for statistical averaging until at least
+        // CrossSpectrumTargetSegments (12) half-overlapping segments fit (n_d ≈ 11.4 ⇒
+        // γ²_95 ≈ 0.25 and pure-noise E[γ²] ≈ 0.088 < 0.10). This removes the non-monotonic
+        // K=2 cliff at n = 1.5·maxSegLen where adding one sample doubled segLen and drove the
+        // 95 % noise floor from 0.65 up to 0.96.
+        while (segLen > minPreferred && SegmentCount(n, segLen) < CrossSpectrumTargetSegments)
+            segLen /= 2;
+
+        // For very short signals (< ~3 s), keep halving down to 64 until ≥2 segments fit.
+        while (segLen >= 128 && segLen + segLen / 2 > n)
+            segLen /= 2;
+
+        if ((segLen & 1) != 0) segLen--;
+        if (segLen < 64 || segLen + segLen / 2 > n) return 0;
+        return segLen;
     }
 
     // Welch cross-spectrum + per-axis auto-spectra computed in a single pass with the
@@ -2493,30 +2604,43 @@ public class TelemetryData
     public static (double[] Freqs, double[] Pxx, double[] Pyy, Complex[] Pxy) ComputeWelchCrossSpectrum(
         double[] x, double[] y, int sampleRate, int segLen = 8192)
     {
+        var (freqs, pxx, pyy, pxy, _) = ComputeWelchCrossSpectrumWithDof(x, y, sampleRate, segLen);
+        return (freqs, pxx, pyy, pxy);
+    }
+
+    // Same Welch cross-spectrum pass, additionally returning the generalized Kish-Welch effective
+    // degrees of freedom n_d weighted by each segment's [1, 6] Hz cross-band energy E_m = √(Ex·Ey).
+    // For stationary signals (E_m = const) this reduces identically to Welch's formula
+    // K / (1 + 2·ρ²·(K−1)/K); when idle/trailhead stretches are present (E_m ≈ 0) they no longer
+    // inflate n_d and hide the true coherence noise floor.
+    internal static (double[] Freqs, double[] Pxx, double[] Pyy, Complex[] Pxy, double EffectiveDof)
+        ComputeWelchCrossSpectrumWithDof(double[] x, double[] y, int sampleRate, int segLen = 8192)
+    {
         if (x == null || y == null || sampleRate <= 0 || x.Length != y.Length)
-            return ([], [], [], []);
+            return ([], [], [], [], 0.0);
 
         int n = x.Length;
-        // Coherence is only meaningful when it averages ≥2 segments: with a single segment
-        // |Pxy|² == Pxx·Pyy holds exactly, so γ² ≡ 1 for every bin and every coherence
-        // gate/weight downstream (lag phase fit, band coherence, coherence plot) is void.
-        // Halve the segment length until at least two half-overlapping segments fit
-        // (step + segLen ≤ n ⟺ n ≥ 1.5·segLen), trading frequency resolution for a
-        // trustworthy γ² on short signals.
-        while (segLen + segLen / 2 > n && segLen >= 128) segLen /= 2;
-        if ((segLen & 1) != 0) segLen--;
-        if (segLen < 64 || segLen + segLen / 2 > n) return ([], [], [], []);
+        segLen = ResolveCrossSpectrumSegmentLength(n, sampleRate, segLen);
+        if (segLen == 0) return ([], [], [], [], 0.0);
 
         var window = Window.HannPeriodic(segLen);
-        double winSumSq = 0;
-        for (int i = 0; i < segLen; i++) winSumSq += window[i] * window[i];
-
         int step = segLen / 2;
+        double winSumSq = 0, lagged = 0;
+        for (int i = 0; i < segLen; i++) winSumSq += window[i] * window[i];
+        for (int i = 0; i + step < segLen; i++) lagged += window[i] * window[i + step];
+        double rho = winSumSq > 0 ? lagged / winSumSq : 0.0;
+
         int bins = segLen / 2;
+        double dF = (double)sampleRate / segLen;
+        int dofBinLo = Math.Max(1, (int)Math.Ceiling(LagPhaseLowHz / dF));
+        int dofBinHi = Math.Min(bins - 1, (int)Math.Floor(LagPhaseHighHz / dF));
+        if (dofBinLo > dofBinHi) { dofBinLo = 1; dofBinHi = bins - 1; }
+
         var pxx = new double[bins];
         var pyy = new double[bins];
         var pxy = new Complex[bins];
         int segCount = 0;
+        var segEnergy = new List<double>((n - segLen) / step + 1);
         var bx = new Complex[segLen];
         var by = new Complex[segLen];
 
@@ -2534,18 +2658,26 @@ public class TelemetryData
             Fourier.Forward(bx, FourierOptions.NoScaling);
             Fourier.Forward(by, FourierOptions.NoScaling);
 
+            double exBand = 0, eyBand = 0;
             for (int k = 0; k < bins; k++)
             {
-                pxx[k] += bx[k].Magnitude * bx[k].Magnitude;
-                pyy[k] += by[k].Magnitude * by[k].Magnitude;
+                double mx2 = bx[k].Real * bx[k].Real + bx[k].Imaginary * bx[k].Imaginary;
+                double my2 = by[k].Real * by[k].Real + by[k].Imaginary * by[k].Imaginary;
+                pxx[k] += mx2;
+                pyy[k] += my2;
                 pxy[k] += bx[k] * Complex.Conjugate(by[k]);
+                if (k >= dofBinLo && k <= dofBinHi)
+                {
+                    exBand += mx2;
+                    eyBand += my2;
+                }
             }
+            segEnergy.Add(Math.Sqrt(exBand * eyBand));
             segCount++;
         }
-        if (segCount == 0) return ([], [], [], []);
+        if (segCount == 0) return ([], [], [], [], 0.0);
 
         double powerScale = 2.0 / (sampleRate * winSumSq);
-        double dF = (double)sampleRate / segLen;
         var freqs = new double[bins];
         for (int k = 0; k < bins; k++)
         {
@@ -2554,7 +2686,22 @@ public class TelemetryData
             pyy[k] = pyy[k] / segCount * powerScale;
             pxy[k] = pxy[k] / segCount * powerScale;
         }
-        return (freqs, pxx, pyy, pxy);
+
+        double sumE = 0, sumE2 = 0, sumAdj = 0;
+        for (int m = 0; m < segEnergy.Count; m++)
+        {
+            double e = segEnergy[m];
+            sumE += e;
+            sumE2 += e * e;
+            if (m > 0) sumAdj += segEnergy[m - 1] * e;
+        }
+        double nominalDof = segCount / (1.0 + 2.0 * rho * rho * (segCount - 1) / segCount);
+        double denomDof = sumE2 + 2.0 * rho * rho * sumAdj;
+        double effectiveDof = denomDof > 0 && sumE > 0
+            ? Math.Min(nominalDof, (sumE * sumE) / denomDof)
+            : nominalDof;
+
+        return (freqs, pxx, pyy, pxy, effectiveDof);
     }
 
     // Trapezoidal integration of a single-sided spectrum (e.g. Pxx) over [fLow, fHigh].
@@ -2610,97 +2757,192 @@ public class TelemetryData
         _                   => 2.0, // Enduro / default
     };
 
-    // Derived from f = 15.76 / sqrt(sag_mm), using travel and discipline sag targets.
+    // Derived from f = 15.76 / sqrt(sag_mm) using discipline vertical wheel travel & sag targets
+    // (23–28 % front, 28–33 % rear, plus modest air-spring / damped velocity-domain headroom).
+    // Front/Rear band midpoints sit 0.30–0.35 Hz apart, consistent with the FreqDiff ≤ 0.4 Hz target.
     public static (double FrontLo, double FrontHi, double RearLo, double RearHi) EigenfrequencyTargetBandFor(
         Discipline? d) => d switch
     {
-        Discipline.XC       => (3.2, 4.1, 2.6, 3.2),
-        Discipline.Trail    => (2.9, 3.6, 2.3, 2.7),
-        Discipline.Downhill => (2.4, 2.7, 1.8, 2.1),
-        _                   => (2.7, 3.2, 2.1, 2.4),
+        Discipline.XC       => (3.0, 3.6, 2.7, 3.2),
+        Discipline.Trail    => (2.6, 3.2, 2.3, 2.8),
+        Discipline.Downhill => (2.1, 2.6, 1.8, 2.2),
+        _                   => (2.4, 2.9, 2.1, 2.6),
     };
 
-    // Peak search deliberately starts at 1.6 Hz to reject most pedaling-cadence content
-    // (typically 1.2-1.6 Hz). The ceiling follows the highest target-band edge plus 0.5 Hz.
-    public static (double MinHz, double MaxHz) BodyResonancePeakBandFor(Discipline? d) =>
-        (1.6, Math.Max(EigenfrequencyTargetBandFor(d).FrontHi,
-            EigenfrequencyTargetBandFor(d).RearHi) + 0.5);
+    // Union body-resonance search band across front and rear (used when no axis is specified).
+    public static (double MinHz, double MaxHz) BodyResonancePeakBandFor(Discipline? d)
+    {
+        var (fLo, fHi, rLo, rHi) = EigenfrequencyTargetBandFor(d);
+        return (Math.Max(1.2, Math.Min(fLo, rLo) - 0.6), Math.Max(fHi, rHi) + 0.6);
+    }
 
-    // Body-resonance peak detection in the velocity domain.
+    // Per-side body-resonance search band: spans the side's green target band plus ±0.6 Hz
+    // (covering the full ±0.5 Hz acceptable margin) floored at 1.2 Hz. Separate per-side bands
+    // prevent soft DH rear setups (< 1.6 Hz) from being clipped while stopping rear peak detection
+    // from wandering up into > 3.8 Hz mid-band chatter.
+    public static (double MinHz, double MaxHz) BodyResonancePeakBandFor(Discipline? d, SuspensionType side)
+    {
+        var (fLo, fHi, rLo, rHi) = EigenfrequencyTargetBandFor(d);
+        var (lo, hi) = side == SuspensionType.Front ? (fLo, fHi) : (rLo, rHi);
+        return (Math.Max(1.2, lo - 0.6), hi + 0.6);
+    }
+
+    // Fractional-octave (~1/5 octave) Gaussian smoothing width in log2(f) for body-resonance
+    // detection and velocity-spectrum envelope display. Suppresses single-bin Welch noise spikes
+    // on broad damped suspension peaks (ζ ≈ 0.4–0.6) by 2–3× while preserving true peak location.
+    internal const double VelocityPeakSmoothingOctaves = 0.18;
+    private const double MinPeakProminenceDb = 0.4;
+
+    /// <summary>
+    /// Computes the log2-frequency Gaussian-smoothed velocity PSD in raw dB (10·log10((mm/s)²/Hz))
+    /// over [minHz, maxHz]. Smoothing runs in linear POWER space (energy-conserving fractional-
+    /// octave smoothing, immune to deep spectral notches) with 1/f_j density weighting so the
+    /// Gaussian integral is unbiased in log-frequency despite linearly spaced FFT bins.
+    /// </summary>
+    internal static double[] SmoothVelocitySpectrumDb(
+        TravelSpectrum spectrum,
+        double minHz = 0.4,
+        double maxHz = 15.0,
+        double sigmaOctaves = VelocityPeakSmoothingOctaves)
+    {
+        var freqs = spectrum.Frequencies;
+        var amps = spectrum.Amplitudes;
+        int n = freqs.Length;
+        var result = new double[n];
+        if (n == 0) return result;
+
+        const double floorRawDb = -120.0;
+        var velPower = new double[n];
+        var logF = new double[n];
+        result[0] = floorRawDb;
+
+        int loIdx = n, hiIdx = 0;
+        for (int k = 1; k < n; k++)
+        {
+            double f = freqs[k];
+            if (f <= 0) { result[k] = floorRawDb; continue; }
+            logF[k] = Math.Log2(f);
+            double v = amps[k] * 2.0 * Math.PI * f;
+            double p = v * v;
+            velPower[k] = p;
+            result[k] = p > 1e-12 ? 10.0 * Math.Log10(p) : floorRawDb;
+            if (f >= minHz && k < loIdx) loIdx = k;
+            if (f <= maxHz) hiIdx = k;
+        }
+
+        if (loIdx > hiIdx || sigmaOctaves <= 0) return result;
+
+        double invSigma = 1.0 / sigmaOctaves;
+        for (int i = loIdx; i <= hiIdx; i++)
+        {
+            double lf = logF[i];
+            double num = 0, den = 0;
+            for (int j = loIdx; j <= hiIdx; j++)
+            {
+                double u = (logF[j] - lf) * invSigma;
+                if (u < -3.5) continue;
+                if (u > 3.5) break;
+                double w = Math.Exp(-0.5 * u * u) / freqs[j];
+                num += w * velPower[j];
+                den += w;
+            }
+            if (den > 0)
+            {
+                double smP = num / den;
+                result[i] = smP > 1e-12 ? 10.0 * Math.Log10(smP) : floorRawDb;
+            }
+        }
+        return result;
+    }
+
+    // Body-resonance peak detection in the smoothed velocity-ASD domain.
     //
-    // The travel-amplitude spectrum is dominated by a 1/f-like trend, so finding
-    // the resonance there requires detrending and threshold heuristics that are
-    // fragile across sessions. Multiplying amplitude by 2πf converts to the
-    // velocity-amplitude spectrum, where the trend is removed and the body
-    // resonance is structurally the dominant feature. We pick the absolute max
-    // of the velocity spectrum in [fMin, fMax]; the returned amplitude is the
-    // original travel amplitude at that bin (so plot markers sit on the travel
-    // curve).
+    // Multiplying travel ASD by 2πf removes the low-frequency 1/f-like slope; log2-frequency
+    // Gaussian smoothing suppresses single-bin Welch noise spikes on the broad damped suspension
+    // resonance (ζ ≈ 0.4–0.6). Only true interior local maxima with at least MinPeakProminenceDb
+    // topological prominence are accepted — monotonic curves (overdamped suspension or dominant
+    // out-of-band slope) return (NaN, 0) instead of pinning falsely onto fMin or fMax.
+    // The returned amplitude is the smoothed travel-ASD amplitude at the interpolated vertex
+    // (peakVel / (2π·peakF)), matching the API contract for velocity plots and PeakAmplitudeRatio.
     public static (double Frequency, double Amplitude) FindDominantPeak(
         TravelSpectrum spectrum, double fMin, double fMax)
     {
         var freqs = spectrum.Frequencies;
         var amps = spectrum.Amplitudes;
         int n = amps.Length;
-        if (n < 2) return (double.NaN, 0);
+        if (n < 4 || fMax <= fMin) return (double.NaN, 0);
+
+        double smoothLo = Math.Max(0.3, fMin * 0.4);
+        double smoothHi = Math.Max(15.0, fMax * 2.0);
+        var sm = SmoothVelocitySpectrumDb(spectrum, smoothLo, smoothHi);
+
+        int envLoIdx = 1;
+        while (envLoIdx < n && freqs[envLoIdx] < smoothLo) envLoIdx++;
+        int envHiIdx = n - 1;
+        while (envHiIdx > 1 && freqs[envHiIdx] > smoothHi) envHiIdx--;
+
+        double promLoHz = Math.Max(0.5, fMin * 0.6);
+        double promHiHz = Math.Min(10.0, fMax * 1.6);
 
         int bestK = -1;
-        double bestVel = 0;
-        for (int i = 1; i < n; i++)
+        double bestDb = double.NegativeInfinity;
+        int searchStart = Math.Max(2, envLoIdx + 1);
+        int searchEnd = Math.Min(n - 2, envHiIdx - 1);
+
+        for (int k = searchStart; k <= searchEnd; k++)
         {
-            double f = freqs[i];
+            double f = freqs[k];
             if (f < fMin || f > fMax) continue;
-            double vel = amps[i] * 2.0 * Math.PI * f;
-            if (vel > bestVel)
+            if (sm[k] < sm[k - 1] || sm[k] < sm[k + 1]) continue;
+            if (sm[k] == sm[k - 1] && sm[k] == sm[k + 1]) continue;
+
+            // Topological prominence within [promLoHz, promHiHz]: ensures a real resonance hill,
+            // rejecting monotonic slopes with tiny numerical ripples.
+            double leftMin = sm[k];
+            for (int j = k - 1; j >= envLoIdx && freqs[j] >= promLoHz; j--)
             {
-                bestVel = vel;
-                bestK = i;
+                if (sm[j] > sm[k]) break;
+                if (sm[j] < leftMin) leftMin = sm[j];
+            }
+            double rightMin = sm[k];
+            for (int j = k + 1; j <= envHiIdx && freqs[j] <= promHiHz; j++)
+            {
+                if (sm[j] > sm[k]) break;
+                if (sm[j] < rightMin) rightMin = sm[j];
+            }
+            double prominence = sm[k] - Math.Max(leftMin, rightMin);
+            if (prominence < MinPeakProminenceDb) continue;
+
+            if (sm[k] > bestDb)
+            {
+                bestDb = sm[k];
+                bestK = k;
             }
         }
 
         if (bestK < 0) return (double.NaN, 0);
 
         double bestF = freqs[bestK];
-        double bestA = amps[bestK];
+        double peakVelDb = sm[bestK];
 
-        // Quadratic peak interpolation in velocity-dB domain. The Hann window
-        // used by ComputeWelchSpectrum has a worst-case scalloping loss of
-        // ~1.4 dB when the true resonance frequency lies between two bins;
-        // fitting a parabola through the three bins around the maximum and
-        // returning the vertex recovers sub-bin accuracy in both frequency
-        // and amplitude (residual error < 0.1 dB). Standard technique in
-        // audio / vibration analysis.
-        if (bestK > 0 && bestK < n - 1)
+        // Sub-bin quadratic refinement on the smoothed velocity-dB curve.
+        double alpha = sm[bestK - 1];
+        double beta = sm[bestK];
+        double gamma = sm[bestK + 1];
+        double denom = alpha - 2.0 * beta + gamma;
+        if (denom < 0)
         {
-            // Velocity at the three bins (peak detection runs in velocity
-            // domain, so the parabola must be fitted in the same domain).
-            double v0 = amps[bestK - 1] * 2.0 * Math.PI * freqs[bestK - 1];
-            double v1 = bestVel;
-            double v2 = amps[bestK + 1] * 2.0 * Math.PI * freqs[bestK + 1];
-            if (v0 > 0 && v1 > 0 && v2 > 0)
+            double delta = 0.5 * (alpha - gamma) / denom;
+            if (delta > -0.5 && delta < 0.5)
             {
-                double alpha = 20.0 * Math.Log10(v0);
-                double beta  = 20.0 * Math.Log10(v1);
-                double gamma = 20.0 * Math.Log10(v2);
-                double denom = alpha - 2.0 * beta + gamma;
-                // denom < 0 confirms the parabola opens downward (true local max)
-                if (denom < 0)
-                {
-                    double delta = 0.5 * (alpha - gamma) / denom;
-                    if (delta > -0.5 && delta < 0.5)
-                    {
-                        double dF = freqs[bestK + 1] - freqs[bestK]; // bin width (constant)
-                        bestF = freqs[bestK] + delta * dF;
-                        double peakVelDb = beta - 0.25 * (alpha - gamma) * delta;
-                        double peakVel = Math.Pow(10.0, peakVelDb / 20.0);
-                        // Convert back to travel amplitude (the API contract
-                        // — callers multiply by 2π·f to get velocity).
-                        bestA = peakVel / (2.0 * Math.PI * bestF);
-                    }
-                }
+                double dF = freqs[bestK + 1] - freqs[bestK];
+                bestF = Math.Clamp(freqs[bestK] + delta * dF, fMin, fMax);
+                peakVelDb = beta - 0.25 * (alpha - gamma) * delta;
             }
         }
 
+        double peakVel = Math.Pow(10.0, peakVelDb / 20.0);
+        double bestA = bestF > 0 ? peakVel / (2.0 * Math.PI * bestF) : 0.0;
         return (bestF, bestA);
     }
 
@@ -2818,52 +3060,54 @@ public class TelemetryData
             ComputeWelchSpectrum((side == SuspensionType.Front ? Front : Rear).Travel, SampleRate, segLen));
 
     /// <summary>
-    /// Memoized Welch cross-spectrum of front vs rear travel over the common length
-    /// (see ComputeWelchCrossSpectrum), shared by lag estimation, the modal split and the
-    /// band-energy/coherence metrics. Passes the original arrays when lengths already match,
-    /// avoiding two full-signal slice copies.
+    /// Memoized Welch cross-spectrum of front vs rear travel over the common length, including
+    /// the generalized Kish-Welch effective degrees of freedom (see ComputeWelchCrossSpectrumWithDof).
+    /// Passes the original arrays when lengths already match, avoiding two full-signal slice copies.
     /// </summary>
-    internal (double[] Freqs, double[] Pxx, double[] Pyy, Complex[] Pxy) GetCrossSpectrum(int segLen = 8192) =>
-        Memo($"crossSpectrum/{segLen}", () =>
+    internal (double[] Freqs, double[] Pxx, double[] Pyy, Complex[] Pxy, double EffectiveDof)
+        GetCrossSpectrumWithDof(int segLen = 8192) =>
+        Memo($"crossSpectrumDof/{segLen}", () =>
         {
             if (Front.Travel is not { Length: > 0 } || Rear.Travel is not { Length: > 0 })
-                return (Array.Empty<double>(), Array.Empty<double>(), Array.Empty<double>(), Array.Empty<Complex>());
+                return (Array.Empty<double>(), Array.Empty<double>(), Array.Empty<double>(), Array.Empty<Complex>(), 0.0);
             int n = Math.Min(Front.Travel.Length, Rear.Travel.Length);
             var x = Front.Travel.Length == n ? Front.Travel : Front.Travel[..n];
             var y = Rear.Travel.Length == n ? Rear.Travel : Rear.Travel[..n];
-            return ComputeWelchCrossSpectrum(x, y, SampleRate, segLen);
+            return ComputeWelchCrossSpectrumWithDof(x, y, SampleRate, segLen);
         });
 
     /// <summary>
+    /// Memoized Welch cross-spectrum of front vs rear travel over the common length
+    /// (see ComputeWelchCrossSpectrum), shared by lag estimation, the modal split and the
+    /// band-energy/coherence metrics.
+    /// </summary>
+    internal (double[] Freqs, double[] Pxx, double[] Pyy, Complex[] Pxy) GetCrossSpectrum(int segLen = 8192)
+    {
+        var (cf, pxx, pyy, pxy, _) = GetCrossSpectrumWithDof(segLen);
+        return (cf, pxx, pyy, pxy);
+    }
+
+    // Shared reliability threshold: when the 95 % coherence noise floor exceeds this value
+    // (fewer than ~10 effective independent averages), cross-spectrum phase, band coherence and
+    // modal energy split are dominated by small-sample noise and flagged low-confidence.
+    public const double CoherenceReliabilityFloor = 0.30;
+
+    /// <summary>
     /// Magnitude-squared coherence that two UNCORRELATED signals exceed with probability
-    /// <paramref name="alpha"/> in the memoized front/rear cross-spectrum. Coherence estimated
-    /// from few Welch segments is strongly biased upward: for independent Gaussian signals
-    /// P(γ̂² > c) = (1 − c)^(n_d − 1), with n_d the number of independent averages, so the
-    /// level is γ²_α = 1 − α^(1/(n_d − 1)). Overlapping segments are not independent; n_d follows
-    /// Welch's variance reduction for the actual window and 50 % overlap,
-    /// n_d = K / (1 + 2·ρ²·(K − 1)/K), ρ = Σ w[i]·w[i+step] / Σ w² (Hann: ρ² ≈ 0.028).
-    /// Examples: K = 3 → 0.80, K = 5 → 0.55, K = 10 → 0.30, K = 50 → 0.06. Returns 1 when the
-    /// spectrum is unavailable or has a single segment (no coherence is significant then).
+    /// <paramref name="alpha"/> in the memoized front/rear cross-spectrum. Uses the generalized
+    /// Kish-Welch effective degrees of freedom n_d from <see cref="GetCrossSpectrumWithDof"/>, so
+    /// both overlapping segments and non-stationary idle stretches are accounted for:
+    /// γ²_α = 1 − α^(1/(n_d − 1)). Returns 1 when the spectrum is unavailable or n_d ≤ 1.
     /// </summary>
     internal double CoherenceSignificanceLevel(double alpha = 0.05) =>
         Memo($"coherenceSignificance/{alpha}", () =>
         {
-            var (cf, _, _, _) = GetCrossSpectrum();
-            if (cf.Length == 0) return 1.0;
-            int segLen = 2 * cf.Length;
-            int step = segLen / 2;
-            int n = Math.Min(Front.Travel.Length, Rear.Travel.Length);
-            int k = (n - segLen) / step + 1;
-            if (k < 2) return 1.0;
-
-            var window = Window.HannPeriodic(segLen);
-            double s2 = 0, lagged = 0;
-            for (int i = 0; i < segLen; i++) s2 += window[i] * window[i];
-            for (int i = 0; i + step < segLen; i++) lagged += window[i] * window[i + step];
-            double rho = lagged / s2;
-            double nd = k / (1.0 + 2.0 * rho * rho * (k - 1) / k);
-            return nd > 1.0 ? 1.0 - Math.Pow(alpha, 1.0 / (nd - 1.0)) : 1.0;
+            var (cf, _, _, _, nd) = GetCrossSpectrumWithDof();
+            if (cf.Length == 0 || nd <= 1.0) return 1.0;
+            return 1.0 - Math.Pow(alpha, 1.0 / (nd - 1.0));
         });
+
+    internal double CoherenceEffectiveDof() => GetCrossSpectrumWithDof().EffectiveDof;
 
     #endregion
 
@@ -2977,15 +3221,24 @@ public class TelemetryData
         }
         double ccTauSec = (double)ccLag / SampleRate;
 
-        // --- Method 2: unwrapped cross-spectrum phase slope dφ/df = 2π·τ -------------------------
-        double phaseTauSec = double.NaN; int phaseBins = 0;
+        // --- Method 2: free-intercept circular phasor-ML delay over the coherent band ------------
+        // Replaces the earlier adjacent-bin wrapped-difference regression: in a contiguous band,
+        // summing (φ_i − φ_{i−1})·Δf telescopes so interior bins cancel out and the slope depends
+        // mostly on the two boundary bins. Maximising the complex resultant magnitude
+        //   R(τ) = |Σ w_k · exp(i·(φ_k − 2π·f_k·τ))| / Σ w_k
+        // over [−τmax, +τmax] uses every coherent bin without phase unwrapping or gap skipping,
+        // weights bins by inverse phase variance γ²/(1 − min(γ², 0.90)) (Hannan-Thomson / Bendat-
+        // Piersol), and cleanly places both pure heave (φ ≈ 0) and pure anti-phase pitch (φ ≈ ±π)
+        // near τ = 0 (rejected by the speed-plausible range and |φ₀| gate).
+        double phaseTauSec = double.NaN;
+        bool phaseOk = false;
         var (cf, pxx, pyy, pxy) = GetCrossSpectrum();
         if (cf.Length > 2)
         {
-            // Contiguous bins across the phase band so consecutive-bin phase differences follow
-            // a real frequency sweep; coherence becomes the fit weight (0 below the floor)
-            // rather than a hard gate.
-            var pf = new List<double>(); var pp = new List<double>(); var pw = new List<double>();
+            var pf = new List<double>();
+            var pp = new List<double>();
+            var pw = new List<double>();
+            double wSum = 0;
             for (int k = 1; k < cf.Length; k++)
             {
                 double freq = cf[k];
@@ -2993,50 +3246,68 @@ public class TelemetryData
                 double d = pxx[k] * pyy[k];
                 double g2 = d > 1e-30 ? (pxy[k].Real * pxy[k].Real + pxy[k].Imaginary * pxy[k].Imaginary) / d : 0.0;
                 if (g2 > 1.0) g2 = 1.0;
+                if (g2 < LagCoherenceFloor) continue;
+
+                double w = g2 / (1.0 - Math.Min(g2, 0.90));
                 pf.Add(freq);
                 // Pxy = X·conj(Y); rear (Y) lagging front (X) by τ ⇒ φ = +2π·f·τ.
                 pp.Add(Math.Atan2(pxy[k].Imaginary, pxy[k].Real));
-                pw.Add(g2 >= LagCoherenceFloor ? g2 : 0.0);
+                pw.Add(w);
+                wSum += w;
             }
-            if (pf.Count >= 4)
+
+            if (pf.Count >= 4 && pf[^1] - pf[0] >= 0.5 && wSum > 0)
             {
-                // Fit dφ/df from WRAPPED phase differences between consecutive coherent bins
-                // instead of cumulatively unwrapping the whole band: an unwrap slip inside an
-                // incoherent (zero-weight) stretch would carry a 2π step into every later bin
-                // and bias the fitted slope (a suffix offset is not absorbable by the fit
-                // intercept), whereas a wrapped difference is immune to constant offsets and a
-                // rare mis-wrapped pair contributes one bounded, down-weighted outlier. A pair
-                // is unambiguous while |2π·Δf·τ| < π, so pairs spanning an incoherent gap wider
-                // than 0.5/τmax are skipped — the wrap count there is unresolvable.
-                double maxGapHz = 0.5 / tauMaxSec;
-                double num = 0, den = 0;
-                int prev = -1;
-                for (int i = 0; i < pf.Count; i++)
+                (double r, double phi0) EvalTau(double tau)
                 {
-                    if (pw[i] <= 0) continue;
-                    phaseBins++;
-                    if (prev >= 0)
+                    double zr = 0, zi = 0;
+                    for (int i = 0; i < pf.Count; i++)
                     {
-                        double dfHz = pf[i] - pf[prev];
-                        if (dfHz <= maxGapHz)
-                        {
-                            double dphi = pp[i] - pp[prev];
-                            while (dphi > Math.PI) dphi -= 2.0 * Math.PI;
-                            while (dphi < -Math.PI) dphi += 2.0 * Math.PI;
-                            double w = Math.Min(pw[i], pw[prev]);
-                            num += w * dphi * dfHz;                 // LS through origin: Δφ = slope·Δf
-                            den += w * dfHz * dfHz;
-                        }
+                        double ang = pp[i] - 2.0 * Math.PI * pf[i] * tau;
+                        zr += pw[i] * Math.Cos(ang);
+                        zi += pw[i] * Math.Sin(ang);
                     }
-                    prev = i;
+                    return (Math.Sqrt(zr * zr + zi * zi) / wSum, Math.Atan2(zi, zr));
                 }
-                if (den > 1e-12)
-                    phaseTauSec = num / den / (2.0 * Math.PI);
+
+                // Coarse 2 ms scan across [−τmax, +τmax], then 0.2 ms refinement around the peak.
+                const double coarseStepSec = 0.002;
+                const double fineStepSec = 0.0002;
+                int nSteps = Math.Max(1, (int)Math.Ceiling(tauMaxSec / coarseStepSec));
+                double bestTau = 0, bestR = -1, bestPhi0 = 0;
+                for (int s = -nSteps; s <= nSteps; s++)
+                {
+                    double tau = Math.Clamp(s * coarseStepSec, -tauMaxSec, tauMaxSec);
+                    var (r, phi0) = EvalTau(tau);
+                    if (r > bestR) { bestR = r; bestTau = tau; bestPhi0 = phi0; }
+                }
+
+                double refineLo = Math.Max(-tauMaxSec, bestTau - coarseStepSec * 1.5);
+                double refineHi = Math.Min(tauMaxSec, bestTau + coarseStepSec * 1.5);
+                for (double tau = refineLo; tau <= refineHi + 1e-9; tau += fineStepSec)
+                {
+                    var (r, phi0) = EvalTau(tau);
+                    if (r > bestR) { bestR = r; bestTau = tau; bestPhi0 = phi0; }
+                }
+
+                // Compare against zero-lag in-phase heave (φ(f) = 0). Small bin counts get a
+                // stricter resultant floor to prevent multiple-testing across the τ grid from
+                // locking onto sparse chance-coherent bins.
+                double rHeave0 = 0;
+                for (int i = 0; i < pf.Count; i++) rHeave0 += pw[i] * Math.Cos(pp[i]);
+                rHeave0 /= wSum;
+                double rMin = Math.Max(0.75, 0.95 - 0.025 * Math.Max(0, pf.Count - 4));
+
+                phaseTauSec = bestTau;
+                phaseOk = bestTau >= tauMinSec && bestTau <= tauMaxSec
+                          && bestR >= rMin
+                          && Math.Abs(bestPhi0) <= Math.PI / 3.0
+                          && bestR - rHeave0 >= 0.05;
             }
         }
 
         // --- Decision: the phase slope is primary; the correlation only confirms ----------------
-        // A real front→rear traversal shows a positive, speed-plausible phase slope in the coherent
+        // A real front→rear traversal shows a positive, speed-plausible phase ramp in the coherent
         // body band. That is the only physically meaningful evidence, so it gates determinability.
         // The band-pass correlation merely *confirms* (blends when it agrees) — it is never trusted
         // on its own, because on heave-dominated trails it locks onto incidental short-lag
@@ -3046,8 +3317,6 @@ public class TelemetryData
         // bound on the true traversal delay. Consequently the modal-split de-lag (CalculateModalSpectrum)
         // removes traversal pseudo-pitch only partially, and any wheelbase/τ speed readout
         // overestimates the effective speed.
-        bool phaseOk = !double.IsNaN(phaseTauSec) && phaseTauSec >= tauMinSec && phaseTauSec <= tauMaxSec
-                       && phaseBins >= 4;
         if (!phaseOk) return (0, ccPeak, false);
 
         bool ccConfirms = ccPeak >= LagCcPeakMin && ccLag >= lagMin && ccLag <= lagMax
@@ -3253,8 +3522,8 @@ public class TelemetryData
     private (double[] Freqs, double[] Coherence, double[] PhaseDeg, double[] PitchPsd, double[] HeavePsd)?
         CalculateModalSpectrumCore()
     {
-        if (!Front.Present || !Rear.Present) return null;
-        if (Front.Travel is not { Length: >= 8192 } || Rear.Travel is not { Length: >= 8192 }) return null;
+        if (!Front.Present || !Rear.Present || SampleRate <= 0) return null;
+        if (Front.Travel is not { Length: > 0 } || Rear.Travel is not { Length: > 0 }) return null;
 
         var (cf, pxx, pyy, pxy) = GetCrossSpectrum();
         if (cf.Length == 0) return null;
@@ -3290,36 +3559,63 @@ public class TelemetryData
         return (cf, coh, phase, spp, shh);
     }
 
-    // G-out gate: a stroke drives an event when it is both deep and fast. Looser than the original
-    // 0.55/0.5 so rear-led and moderate events are caught too (more events → more robust stats).
-    // GoutDepthFrac is relative to that end's own max available travel (fixed, transfers across
-    // sessions). GoutVelFrac is relative to the session's own max stroke velocity (fVelMax/rVelMax),
-    // NOT an absolute mm/s threshold — absolute thresholds do not transfer across bikes, travel
-    // classes and disciplines, where "fast" spans a wide range of raw velocities. The deliberate
-    // trade-off: a single extreme hit in a session raises the velocity bar for that whole session,
-    // so event counts are not directly comparable across sessions (a smooth session and a session
-    // with one huge hit are not judged against the same absolute speed).
+    /// <summary>
+    /// Shared anti-phase (pitch-mode) energy fraction ∫Spp / ∫(Spp+Shh) over the body band
+    /// [1 Hz, fSplit], paired with whether front→rear traversal de-lagging was applied.
+    /// </summary>
+    internal (double Fraction, bool DeLagged)? CalculateAntiPhaseEnergyFraction(Discipline? discipline)
+    {
+        var modal = CalculateModalSpectrum();
+        if (modal is not { } md) return null;
+        double fSplit = FrequencySplitFor(discipline);
+        var sum = new double[md.PitchPsd.Length];
+        for (int k = 0; k < sum.Length; k++) sum[k] = md.PitchPsd[k] + md.HeavePsd[k];
+        double ep = IntegrateBand(md.Freqs, md.PitchPsd, 1.0, fSplit);
+        double et = IntegrateBand(md.Freqs, sum, 1.0, fSplit);
+        if (et <= 1e-30) return null;
+        var (_, _, lagDetermined) = GetFrontRearLag();
+        return (ep / et, lagDetermined);
+    }
+
+    // G-out / big-load event gate: a compression qualifies when it is deep (≥ 45 % travel),
+    // shows a real compression excursion (≥ 15 % of max travel above the prior 0.25 s baseline,
+    // rejecting 2–3 mm chatter ripples while sitting deep in travel), and reaches at least 50 % of
+    // that end's robust P90 stroke peak velocity. Using P90 instead of session-max makes the gate
+    // immune to a single extreme square-edge rock strike (e.g. 14 m/s), which previously raised
+    // the threshold so high that genuine G-outs and landings were dropped and introduced F/R
+    // selection bias when only one wheel hit a sharp edge.
     private const double GoutDepthFrac = 0.45;
-    private const double GoutVelFrac = 0.40;
+    private const double GoutVelQuantile = 0.90;
+    private const double GoutVelFrac = 0.50;
+    private const double GoutMinExcursionFrac = 0.15;
+    private const double GoutExcursionLookbackSec = 0.25;
+    private const double GoutSameSideNmsSec = 0.15;
+    // Cross-end pairing window anchored on the stroke's travel peak (not Start): covers rear-first
+    // jump landings (−0.12 s), simultaneous G-outs (0 s), and front→rear terrain hits (+τ + 0.08 s,
+    // at least +0.20 s, capped at 0.50 s).
+    private const double GoutRearFirstMarginSec = 0.12;
+    private const double GoutFrontFirstMinReachSec = 0.20;
+    private const double GoutFrontFirstLagMarginSec = 0.08;
+    private const double GoutFrontFirstMaxReachSec = 0.50;
     // Below this many events the asymmetry headline is small-N noise and is shown as indicative only.
     public const int GoutMinReliableEvents = 12;
     // A paired G-out event counts as asymmetric when |front% − rear%| exceeds this many points.
     public const double GoutAsymmetryThresholdPp = 25.0;
 
     /// <summary>
-    /// G-out load-symmetry events. Each deep+fast compression (front OR rear) is one event; the
-    /// opposite end's response is read as the peak travel actually reached in the lag-aligned window
-    /// — not the nearest stroke — so a genuinely uncompressed end reads ~0 % instead of snapping to a
-    /// random micro-stroke. Front- and rear-led triggers for the same impact are de-duplicated.
-    /// Returns each side's used travel (% of available). Null without both suspensions / geometry /
-    /// strokes.
+    /// G-out load-symmetry events. Qualifying deep compressions (front or rear) are collapsed per
+    /// side via non-maximum suppression at their travel peak, paired 1-to-1 across ends over a
+    /// bidirectional window covering simultaneous G-outs, front-first terrain hits and rear-first
+    /// landings, and for unmatched single-sided hits paired against the opposite end's peak travel
+    /// in that same window. Returns each side's used travel (% of available). Null without both
+    /// suspensions / geometry / strokes.
     /// </summary>
     public IReadOnlyList<(double FrontPct, double RearPct)>? CalculateGoutEvents() =>
         Memo("goutEvents", CalculateGoutEventsCore);
 
     private IReadOnlyList<(double FrontPct, double RearPct)>? CalculateGoutEventsCore()
     {
-        if (!Front.Present || !Rear.Present) return null;
+        if (!Front.Present || !Rear.Present || SampleRate <= 0) return null;
         if (Front.Travel is not { Length: > 0 } || Rear.Travel is not { Length: > 0 }) return null;
         var fStrokes = Front.Strokes?.Compressions;
         var rStrokes = Rear.Strokes?.Compressions;
@@ -3329,98 +3625,190 @@ public class TelemetryData
         if (maxF <= 0 || maxR <= 0) return null;
 
         int n = Math.Min(Front.Travel.Length, Rear.Travel.Length);
-        var (lag, _, _) = GetFrontRearLag();
-        // Response-window slack past the lag-aligned stroke. Deliberately WITHOUT the |lag| term:
-        // the window is already shifted by lag, so re-adding |lag| here would stretch its reach to
-        // 0.2 s + 2·|lag| past the driving stroke and read unrelated later hits as this event's
-        // response (masking true asymmetry on fast repeated terrain). 0.2 s covers the residual
-        // lag-estimate error (the fitted τ is a lower bound, see EstimateFrontRearLag).
-        int slack = (int)Math.Round(0.2 * SampleRate);
-        // Dedup tolerance between front-led and rear-led triggers of the SAME impact: their front
-        // indices differ by up to the lag-estimate error, so |lag| stays included here.
-        int tol = slack + Math.Abs(lag);
+        var (rawLag, _, lagDetermined) = GetFrontRearLag();
+        int lag = lagDetermined ? Math.Max(0, rawLag) : 0;
 
-        double fVelMax = fStrokes is { Length: > 0 } ? fStrokes.Max(s => s.Stat.MaxVelocity) : 0;
-        double rVelMax = rStrokes is { Length: > 0 } ? rStrokes.Max(s => s.Stat.MaxVelocity) : 0;
+        int lookback = Math.Max(1, (int)Math.Round(GoutExcursionLookbackSec * SampleRate));
+        int sameSideNms = Math.Max(1, (int)Math.Round(GoutSameSideNmsSec * SampleRate));
+        int rearFirstMargin = Math.Max(1, (int)Math.Round(GoutRearFirstMarginSec * SampleRate));
+        int frontFirstReach = Math.Min(
+            Math.Max(1, (int)Math.Round(GoutFrontFirstMaxReachSec * SampleRate)),
+            Math.Max(
+                lag + (int)Math.Round(GoutFrontFirstLagMarginSec * SampleRate),
+                (int)Math.Round(GoutFrontFirstMinReachSec * SampleRate)));
 
-        // Peak travel (mm) actually reached within [a, b], clamped to the data. NaN when the
-        // requested window lies entirely outside the data (e.g. a G-out in the last ~0.3 s of the
-        // recording, where the lag-shifted response window runs past the end of the array) — callers
-        // must skip such candidates rather than reading the clamp as a genuine 0 mm (uncompressed)
-        // response, which would falsely count the event as asymmetric.
+        static double LinearPercentile(double[] sorted, double q)
+        {
+            int cnt = sorted.Length;
+            if (cnt == 0) return 0;
+            if (cnt == 1) return sorted[0];
+            double rank = Math.Clamp(q, 0.0, 1.0) * (cnt - 1);
+            int lo = (int)Math.Floor(rank), hi = (int)Math.Ceiling(rank);
+            return lo == hi ? sorted[lo] : sorted[lo] + (sorted[hi] - sorted[lo]) * (rank - lo);
+        }
+
+        static double RobustVelocityRef(Stroke[]? strokes)
+        {
+            if (strokes is not { Length: > 0 }) return 0;
+            var vels = new List<double>(strokes.Length);
+            foreach (var s in strokes)
+            {
+                double v = s.Stat.MaxVelocity;
+                if (double.IsFinite(v) && v > 0) vels.Add(v);
+            }
+            if (vels.Count == 0) return 0;
+            var arr = vels.ToArray();
+            Array.Sort(arr);
+            return LinearPercentile(arr, GoutVelQuantile);
+        }
+
         double WindowMax(double[] travel, int a, int b)
         {
-            if (a < 0) a = 0;
-            if (b > n - 1) b = n - 1;
-            if (a > b) return double.NaN;
             double mx = 0;
             for (int i = a; i <= b; i++) if (travel[i] > mx) mx = travel[i];
             return mx;
         }
 
-        // Each candidate tagged with the front-impact sample index, for dedup across the two triggers.
-        var raw = new List<(int frontIdx, double frontPct, double rearPct)>();
-
-        // Front-led: the front drives, the rear responds τ later in [Start+lag, End+lag+slack].
-        // Events whose CORE lag-aligned window [Start+lag, End+lag] is clipped by the recording
-        // edge are skipped entirely: a partially clipped window can miss the response peak and
-        // read a spuriously low value, falsely counting the event as asymmetric (the NaN guard
-        // in WindowMax only catches windows lying ENTIRELY outside the data).
-        if (fStrokes is { Length: > 0 } && fVelMax > 0)
-            foreach (var fs in fStrokes)
-            {
-                if (fs.Stat.MaxTravel < GoutDepthFrac * maxF) continue;
-                if (fs.Stat.MaxVelocity < GoutVelFrac * fVelMax) continue;
-                if (fs.Start + lag < 0 || fs.End + lag > n - 1) continue;
-                var rearMm = WindowMax(Rear.Travel, fs.Start + lag, fs.End + lag + slack);
-                if (double.IsNaN(rearMm)) continue;
-                raw.Add((fs.Start,
-                    Math.Min(fs.Stat.MaxTravel / maxF * 100.0, 100.0),
-                    Math.Min(rearMm / maxR * 100.0, 100.0)));
-            }
-
-        // Rear-led: the rear drives, the front impact was τ earlier in [Start−lag−slack, End−lag].
-        // Same core-window edge rule as above (mirror case at the recording start).
-        if (rStrokes is { Length: > 0 } && rVelMax > 0)
-            foreach (var rs in rStrokes)
-            {
-                if (rs.Stat.MaxTravel < GoutDepthFrac * maxR) continue;
-                if (rs.Stat.MaxVelocity < GoutVelFrac * rVelMax) continue;
-                if (rs.Start - lag < 0 || rs.End - lag > n - 1) continue;
-                var frontMm = WindowMax(Front.Travel, rs.Start - lag - slack, rs.End - lag);
-                if (double.IsNaN(frontMm)) continue;
-                raw.Add((rs.Start - lag,
-                    Math.Min(frontMm / maxF * 100.0, 100.0),
-                    Math.Min(rs.Stat.MaxTravel / maxR * 100.0, 100.0)));
-            }
-
-        if (raw.Count == 0) return new List<(double FrontPct, double RearPct)>();
-
-        // Dedup: front- and rear-led triggers for one impact land at ~the same front index. Sort by
-        // impact, collapse neighbours within tol of the KEPT event, keeping the heavier-loaded of
-        // the pair. The anchor must be the kept event's index, not the last candidate's — advancing
-        // it on every candidate would chain-merge whole trains of distinct events spaced within tol
-        // into a single event, deflating GoutEventCount and biasing the asymmetry sample.
-        raw.Sort((x, y) => x.frontIdx.CompareTo(y.frontIdx));
-        var events = new List<(double FrontPct, double RearPct)>();
-        int keptIdx = int.MinValue;
-        foreach (var e in raw)
+        List<(int peakIdx, double peakPct)> ExtractPeaks(Stroke[]? strokes, double[] travel, double maxTravel, double velRef)
         {
-            if (events.Count > 0 && e.frontIdx - keptIdx <= tol)
+            var candidates = new List<(int peakIdx, double peakPct)>();
+            if (strokes is not { Length: > 0 } || velRef <= 0) return candidates;
+            double depthFloor = GoutDepthFrac * maxTravel;
+            double velFloor = GoutVelFrac * velRef;
+            double excursionFloor = GoutMinExcursionFrac * maxTravel;
+
+            foreach (var s in strokes)
             {
-                var prev = events[^1];
-                if (e.frontPct + e.rearPct > prev.FrontPct + prev.RearPct)
+                if (s.End < s.Start || s.Start >= n || s.End < 0) continue;
+                if (s.Stat.MaxVelocity < velFloor) continue;
+
+                int start = Math.Max(0, s.Start);
+                int end = Math.Min(n - 1, s.End);
+                int peakIdx = start;
+                double peakMm = travel[start];
+                for (int i = start + 1; i <= end; i++)
                 {
-                    events[^1] = (e.frontPct, e.rearPct);
-                    keptIdx = e.frontIdx;
+                    if (travel[i] > peakMm)
+                    {
+                        peakMm = travel[i];
+                        peakIdx = i;
+                    }
                 }
+                if (peakMm < depthFloor) continue;
+
+                // Measure excursion above the minimum travel in [min(start, peak − lookback), peak].
+                // Using the pre-peak lookback tolerates chatter-split strokes inside a single G-out
+                // while rejecting micro-ripples occurring at steady deep travel.
+                int exLo = Math.Max(0, Math.Min(start, peakIdx - lookback));
+                double minPre = peakMm;
+                for (int i = exLo; i <= peakIdx; i++)
+                    if (travel[i] < minPre) minPre = travel[i];
+                if (peakMm - minPre < excursionFloor) continue;
+
+                candidates.Add((peakIdx, Math.Min(peakMm / maxTravel * 100.0, 100.0)));
             }
-            else
+
+            if (candidates.Count <= 1) return candidates;
+
+            // Greedy descending non-maximum suppression per side: collapses chatter-split sub-peaks
+            // within ±sameSideNms into the deepest peak without ever chain-merging separate hits.
+            candidates.Sort((a, b) =>
             {
-                events.Add((e.frontPct, e.rearPct));
-                keptIdx = e.frontIdx;
+                int cmp = b.peakPct.CompareTo(a.peakPct);
+                return cmp != 0 ? cmp : a.peakIdx.CompareTo(b.peakIdx);
+            });
+            var kept = new List<(int peakIdx, double peakPct)>(candidates.Count);
+            foreach (var c in candidates)
+            {
+                bool suppressed = false;
+                for (int j = 0; j < kept.Count; j++)
+                {
+                    if (Math.Abs(c.peakIdx - kept[j].peakIdx) <= sameSideNms)
+                    {
+                        suppressed = true;
+                        break;
+                    }
+                }
+                if (!suppressed) kept.Add(c);
+            }
+            kept.Sort((a, b) => a.peakIdx.CompareTo(b.peakIdx));
+            return kept;
+        }
+
+        double fVelRef = RobustVelocityRef(fStrokes);
+        double rVelRef = RobustVelocityRef(rStrokes);
+        var fPeaks = ExtractPeaks(fStrokes, Front.Travel, maxF, fVelRef);
+        var rPeaks = ExtractPeaks(rStrokes, Rear.Travel, maxR, rVelRef);
+
+        if (fPeaks.Count == 0 && rPeaks.Count == 0)
+            return new List<(double FrontPct, double RearPct)>();
+
+        // 1-to-1 pairing of front and rear qualifying peaks within the bidirectional window
+        // dt = rearPeak − frontPeak ∈ [−rearFirstMargin, +frontFirstReach]. Scoring by
+        // min(|dt|, |dt − lag|) pairs both simultaneous G-outs (dt ≈ 0) and traversal-delayed
+        // terrain hits (dt ≈ +lag) cleanly without WindowMax spillover into neighbouring bumps.
+        var pairs = new List<(int fi, int ri, int alignDist, int absDt)>();
+        for (int fi = 0; fi < fPeaks.Count; fi++)
+        {
+            int fp = fPeaks[fi].peakIdx;
+            for (int ri = 0; ri < rPeaks.Count; ri++)
+            {
+                int dt = rPeaks[ri].peakIdx - fp;
+                if (dt < -rearFirstMargin) continue;
+                if (dt > frontFirstReach) break; // rPeaks is sorted chronologically
+                int absDt = Math.Abs(dt);
+                int alignDist = lag > 0 ? Math.Min(absDt, Math.Abs(dt - lag)) : absDt;
+                pairs.Add((fi, ri, alignDist, absDt));
             }
         }
+        pairs.Sort((a, b) =>
+        {
+            int c = a.alignDist.CompareTo(b.alignDist);
+            if (c != 0) return c;
+            c = a.absDt.CompareTo(b.absDt);
+            if (c != 0) return c;
+            c = a.fi.CompareTo(b.fi);
+            return c != 0 ? c : a.ri.CompareTo(b.ri);
+        });
+
+        var matchedF = new bool[fPeaks.Count];
+        var matchedR = new bool[rPeaks.Count];
+        var resolved = new List<(int sortIdx, double FrontPct, double RearPct)>();
+
+        foreach (var (fi, ri, _, _) in pairs)
+        {
+            if (matchedF[fi] || matchedR[ri]) continue;
+            matchedF[fi] = true;
+            matchedR[ri] = true;
+            resolved.Add((fPeaks[fi].peakIdx, fPeaks[fi].peakPct, rPeaks[ri].peakPct));
+        }
+
+        // Unmatched front-led events: read the actual rear peak across the full unclipped
+        // bidirectional window (skipping events near recording edges where the window clips).
+        for (int fi = 0; fi < fPeaks.Count; fi++)
+        {
+            if (matchedF[fi]) continue;
+            int lo = fPeaks[fi].peakIdx - rearFirstMargin;
+            int hi = fPeaks[fi].peakIdx + frontFirstReach;
+            if (lo < 0 || hi > n - 1) continue;
+            double rearMm = WindowMax(Rear.Travel, lo, hi);
+            resolved.Add((fPeaks[fi].peakIdx, fPeaks[fi].peakPct, Math.Min(rearMm / maxR * 100.0, 100.0)));
+        }
+
+        // Unmatched rear-led events: mirror window on Front.Travel.
+        for (int ri = 0; ri < rPeaks.Count; ri++)
+        {
+            if (matchedR[ri]) continue;
+            int lo = rPeaks[ri].peakIdx - frontFirstReach;
+            int hi = rPeaks[ri].peakIdx + rearFirstMargin;
+            if (lo < 0 || hi > n - 1) continue;
+            double frontMm = WindowMax(Front.Travel, lo, hi);
+            resolved.Add((rPeaks[ri].peakIdx - lag, Math.Min(frontMm / maxF * 100.0, 100.0), rPeaks[ri].peakPct));
+        }
+
+        resolved.Sort((a, b) => a.sortIdx.CompareTo(b.sortIdx));
+        var events = new List<(double FrontPct, double RearPct)>(resolved.Count);
+        foreach (var e in resolved) events.Add((e.FrontPct, e.RearPct));
         return events;
     }
 
@@ -3439,7 +3827,8 @@ public class TelemetryData
         double? frontRebCompP95 = null, rearRebCompP95 = null;
         double? frontTravelP95Median = null, rearTravelP95Median = null;
         double fSplit = FrequencySplitFor(discipline);
-        var (peakMinHz, peakMaxHz) = BodyResonancePeakBandFor(discipline);
+        var (frontPeakMinHz, frontPeakMaxHz) = BodyResonancePeakBandFor(discipline, SuspensionType.Front);
+        var (rearPeakMinHz, rearPeakMaxHz) = BodyResonancePeakBandFor(discipline, SuspensionType.Rear);
 
         var maxF = Linkage?.MaxFrontTravel ?? 0;
         var maxR = Linkage?.MaxRearTravel ?? 0;
@@ -3549,27 +3938,29 @@ public class TelemetryData
             catch { /* not enough strokes for polynomial fit */ }
         }
 
-        if (Front.Present && Front.Travel != null && Front.Travel.Length >= 8192)
+        if (Front.Present && Front.Travel is { Length: >= 64 })
         {
             var spec = GetTravelSpectrum(SuspensionType.Front);
             if (spec.Amplitudes.Length > 0)
             {
-                var (f, a) = FindDominantPeak(spec, peakMinHz, peakMaxHz);
-                if (!double.IsNaN(f)) { fPeak = f; fAmp = a; }
+                var (f, a) = FindDominantPeak(spec, frontPeakMinHz, frontPeakMaxHz);
+                if (!double.IsNaN(f)) { fPeak = f; fAmp = a * 2.0 * Math.PI * f; }
             }
         }
-        if (Rear.Present && Rear.Travel != null && Rear.Travel.Length >= 8192)
+        if (Rear.Present && Rear.Travel is { Length: >= 64 })
         {
             var spec = GetTravelSpectrum(SuspensionType.Rear);
             if (spec.Amplitudes.Length > 0)
             {
-                var (f, a) = FindDominantPeak(spec, peakMinHz, peakMaxHz);
-                if (!double.IsNaN(f)) { rPeak = f; rAmp = a; }
+                var (f, a) = FindDominantPeak(spec, rearPeakMinHz, rearPeakMaxHz);
+                if (!double.IsNaN(f)) { rPeak = f; rAmp = a * 2.0 * Math.PI * f; }
             }
         }
         if (fPeak.HasValue && rPeak.HasValue)
             freqDiff = Math.Abs(fPeak.Value - rPeak.Value);
-        // Michelson-style imbalance index, same convention as the velocity ratios.
+        // Michelson-style imbalance index on the smoothed VELOCITY resonance peak amplitude
+        // (matching the heights shown on the velocity spectrum plot, without the 1/f penalty that
+        // comparing travel amplitude at differing front/rear eigenfrequencies introduced).
         if (fAmp.HasValue && rAmp.HasValue && fAmp.Value + rAmp.Value > 1e-9)
             ampRatio = (fAmp.Value - rAmp.Value) / (fAmp.Value + rAmp.Value);
 
@@ -3579,14 +3970,14 @@ public class TelemetryData
         //   Mid   [fSplit, 10]   transition / frame transmission
         //   Wheel [10, 25]       unsprung-mass / tire-stiffness resonance
         //   High  [25, 50]       above-resonance noise (spoke modes, drivetrain, frame chatter)
+        double? coherenceNoiseLevel = null;
         if (Front.Present && Rear.Present
-            && Front.Travel != null && Rear.Travel != null
-            && Front.Travel.Length >= 8192 && Rear.Travel.Length >= 8192
-            && Front.Travel.Length == Rear.Travel.Length)
+            && Front.Travel is { Length: > 0 } && Rear.Travel is { Length: > 0 })
         {
             var (cf, pxx, pyy, pxy) = GetCrossSpectrum();
             if (cf.Length > 0)
             {
+                coherenceNoiseLevel = CoherenceSignificanceLevel();
                 static double? RatioDb(double[] freqs, double[] f, double[] r, double lo, double hi)
                 {
                     var ef = IntegrateBand(freqs, f, lo, hi);
@@ -3609,6 +4000,7 @@ public class TelemetryData
         // Time-domain pitch attitude (laufzeit-corrected) + modal energy split + G-out symmetry.
         double? pitchMeanDeg = null, pitchStabilityDeg = null, pitchModeEnergy = null, goutAsymPct = null;
         int? goutEventCount = null;
+        bool? modalDeLagged = null;
         double? maxFrontTravelMm = maxF > 0 ? maxF : null;
         double? maxRearTravelMm = maxR > 0 ? maxR : null;
         double? wheelbaseMm = Linkage is { Wheelbase: > 0 } ? Linkage.Wheelbase : null;
@@ -3624,14 +4016,10 @@ public class TelemetryData
                 pitchStabilityDeg = ps.Std;
             }
 
-            var modal = CalculateModalSpectrum();
-            if (modal is { } md)
+            if (CalculateAntiPhaseEnergyFraction(discipline) is { } antiPhase)
             {
-                var sum = new double[md.PitchPsd.Length];
-                for (int k = 0; k < sum.Length; k++) sum[k] = md.PitchPsd[k] + md.HeavePsd[k];
-                var ep = IntegrateBand(md.Freqs, md.PitchPsd, 1.0, fSplit);
-                var et = IntegrateBand(md.Freqs, sum, 1.0, fSplit);
-                if (et > 1e-30) pitchModeEnergy = ep / et;
+                pitchModeEnergy = antiPhase.Fraction;
+                modalDeLagged = antiPhase.DeLagged;
             }
 
             var gout = CalculateGoutEvents();
@@ -3662,7 +4050,8 @@ public class TelemetryData
             frontVelocityShapeBeta, rearVelocityShapeBeta,
             Linkage?.MaxRearStroke, Linkage?.ShockWheelCoeffs,
             frontRebCompP95, rearRebCompP95,
-            frontTravelP95Median, rearTravelP95Median);
+            frontTravelP95Median, rearTravelP95Median,
+            coherenceNoiseLevel, modalDeLagged);
     }
 
     #endregion

@@ -579,7 +579,7 @@ public partial class CompareSessionsViewModel : ViewModelBase
         {
             var p = new CompareSpectrumPlot(new Plot(), SuspensionType.Front,
                 minHz: 1.0, maxHz: 10.0,
-                topHeadroomDb: 2.0,
+                topHeadroomDb: 6.0,
                 mode: WheelSpectrumMode.Velocity,
                 disciplines: disciplinesByData);
             p.LoadMultipleSessions(sessionData);
@@ -594,7 +594,7 @@ public partial class CompareSessionsViewModel : ViewModelBase
         {
             var p = new CompareSpectrumPlot(new Plot(), SuspensionType.Rear,
                 minHz: 1.0, maxHz: 10.0,
-                topHeadroomDb: 2.0,
+                topHeadroomDb: 6.0,
                 mode: WheelSpectrumMode.Velocity,
                 disciplines: disciplinesByData);
             p.LoadMultipleSessions(sessionData);
@@ -609,7 +609,7 @@ public partial class CompareSessionsViewModel : ViewModelBase
         {
             var p = new CompareSpectrumPlot(new Plot(), SuspensionType.Front,
                 minHz: 1.0, maxHz: 10.0,
-                topHeadroomDb: 3.0,
+                topHeadroomDb: 5.0,
                 disciplines: disciplinesByData);
             p.LoadMultipleSessions(sessionData);
             var svg = p.Plot.GetSvgXml(width, height);
@@ -623,7 +623,7 @@ public partial class CompareSessionsViewModel : ViewModelBase
         {
             var p = new CompareSpectrumPlot(new Plot(), SuspensionType.Rear,
                 minHz: 1.0, maxHz: 10.0,
-                topHeadroomDb: 3.0,
+                topHeadroomDb: 5.0,
                 disciplines: disciplinesByData);
             p.LoadMultipleSessions(sessionData);
             var svg = p.Plot.GetSvgXml(width, height);
@@ -637,10 +637,10 @@ public partial class CompareSessionsViewModel : ViewModelBase
         {
             var p = new CompareSpectrumPlot(new Plot(), SuspensionType.Front,
                 minHz: 10.0, maxHz: 100.0,
-                peakMinHz: 0.0, peakMaxHz: 0.0,
                 segmentLength: 4096,
-                topHeadroomDb: 3.0,
-                lineWidth: 1.5f);
+                topHeadroomDb: 5.0,
+                lineWidth: 1.5f,
+                useDisciplinePeakBands: false);
             p.LoadMultipleSessions(sessionData);
             var svg = p.Plot.GetSvgXml(width, height);
             _frontTravelSpectrumHighXml = svg;
@@ -653,10 +653,10 @@ public partial class CompareSessionsViewModel : ViewModelBase
         {
             var p = new CompareSpectrumPlot(new Plot(), SuspensionType.Rear,
                 minHz: 10.0, maxHz: 100.0,
-                peakMinHz: 0.0, peakMaxHz: 0.0,
                 segmentLength: 4096,
-                topHeadroomDb: 3.0,
-                lineWidth: 1.5f);
+                topHeadroomDb: 5.0,
+                lineWidth: 1.5f,
+                useDisciplinePeakBands: false);
             p.LoadMultipleSessions(sessionData);
             var svg = p.Plot.GetSvgXml(width, height);
             _rearTravelSpectrumHighXml = svg;
