@@ -448,4 +448,33 @@ public class AuditFixTests
         Assert.Equal(-125.0, comparePlot.Axes.Bottom.Min, 6);
         Assert.Equal(125.0, comparePlot.Axes.Bottom.Max, 6);
     }
+
+    [Fact]
+    public void VelocityHistogramPlots_WithEmptyBins_DoNotThrow()
+    {
+        var data = new TelemetryData
+        {
+            SampleRate = 100,
+            Linkage = CreateLinearLinkage(),
+            Front = new Suspension
+            {
+                Present = true,
+                Travel = [],
+                Velocity = [],
+                TravelBins = [],
+                VelocityBins = [],
+                FineVelocityBins = [],
+                Strokes = new Strokes { Compressions = [], Rebounds = [], Idlings = [] }
+            },
+            Rear = new Suspension { Present = false, Strokes = new Strokes() }
+        };
+
+        var ls = data.CalculateLowSpeedVelocityHistogram(SuspensionType.Front, 200);
+        Assert.Empty(ls.Bins);
+        Assert.Empty(ls.Values);
+
+        new VelocityHistogramPlot(new Plot(), SuspensionType.Front).LoadTelemetryData(data);
+        new LowSpeedVelocityHistogramPlot(new Plot(), SuspensionType.Front).LoadTelemetryData(data);
+        new VelocityDistributionComparisonPlot(new Plot()).LoadTelemetryData(data);
+    }
 }

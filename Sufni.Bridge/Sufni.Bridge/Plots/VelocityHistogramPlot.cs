@@ -110,6 +110,9 @@ public class VelocityHistogramPlot(Plot plot, SuspensionType type) : TelemetryPl
             ? telemetryData.FrontVelocityDeadBand()
             : telemetryData.RearWheelVelocityDeadBand();
         var data = telemetryData.CalculateVelocityHistogram(type);
+        if (data.Bins.Count < 2)
+            return;
+
         var step = data.Bins[1] - data.Bins[0];
         var maxY = 0.0;
 
@@ -120,7 +123,8 @@ public class VelocityHistogramPlot(Plot plot, SuspensionType type) : TelemetryPl
             double colTotal = 0;
             for (var j = 0; j < TelemetryData.TravelBinsForVelocityHistogram; j++)
                 colTotal += data.Values[i][j];
-            if (colTotal > maxY) maxY = colTotal;
+            var midMs = (data.Bins[i] + step / 2.0) / 1000.0;
+            if (System.Math.Abs(midMs) <= VelocityLimitMs && colTotal > maxY) maxY = colTotal;
 
             for (var j = 0; j < TelemetryData.TravelBinsForVelocityHistogram; j++)
             {

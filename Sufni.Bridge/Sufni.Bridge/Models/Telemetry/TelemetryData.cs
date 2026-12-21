@@ -1435,7 +1435,10 @@ public class TelemetryData
     {
         var suspension = type == SuspensionType.Front ? Front : Rear;
 
-        var srcBins = suspension.TravelBins.Length - 1;
+        var srcBins = suspension.TravelBins is { Length: >= 2 } ? suspension.TravelBins.Length - 1 : 0;
+        if (suspension.FineVelocityBins is not { Length: >= 2 } || srcBins <= 0)
+            return new StackedHistogramData([], []);
+
         var stepFine = suspension.FineVelocityBins[1] - suspension.FineVelocityBins[0];
         var hist = new double[suspension.FineVelocityBins.Length - 1][];
         for (var i = 0; i < hist.Length; i++)

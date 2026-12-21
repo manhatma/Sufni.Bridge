@@ -42,6 +42,9 @@ public class LowSpeedVelocityHistogramPlot(Plot plot, SuspensionType type, doubl
             ? telemetryData.FrontVelocityDeadBand()
             : telemetryData.RearWheelVelocityDeadBand();
         var data = telemetryData.CalculateLowSpeedVelocityHistogram(type, highSpeedThreshold);
+        if (data.Bins.Count < 2)
+            return;
+
         var step = data.Bins[1] - data.Bins[0];
         var maxY = 0.0;
 

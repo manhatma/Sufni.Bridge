@@ -99,12 +99,20 @@ public class VelocityDistributionComparisonPlot(Plot plot) : TelemetryPlot(plot)
         void AddSuspension(SuspensionType type)
         {
             var data = telemetryData.CalculateVelocityHistogram(type);
+            if (data.Bins.Count < 2)
+                return;
+
             var step = data.Bins[1] - data.Bins[0];
             var color = type == SuspensionType.Front ? FrontColor : RearColor;
 
             var summedValues = new double[data.Values.Count];
             for (var i = 0; i < data.Values.Count; i++)
+            {
                 summedValues[i] = data.Values[i].Sum();
+                var midMs = (data.Bins[i] + step / 2.0) / 1000.0;
+                if (Math.Abs(midMs) <= VelocityLimitMs && summedValues[i] > maxY)
+                    maxY = summedValues[i];
+            }
 
             // Velocity on X (m/s), time% on Y — vertical bars
             var bars = summedValues.Select((value, i) => new Bar
@@ -120,10 +128,6 @@ public class VelocityDistributionComparisonPlot(Plot plot) : TelemetryPlot(plot)
 
             if (bars.Count > 0)
                 Plot.Add.Bars(bars);
-
-            if (summedValues.Length > 0)
-                maxY = Math.Max(maxY, summedValues.Max());
-
         }
 
         if (telemetryData.Front.Present)

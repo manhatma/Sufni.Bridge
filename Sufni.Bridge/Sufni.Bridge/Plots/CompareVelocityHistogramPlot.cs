@@ -43,10 +43,10 @@ public class CompareVelocityHistogramPlot(Plot plot, SuspensionType type) : Sufn
                 for (var j = 0; j < histData.Values[i].Length; j++)
                     total += histData.Values[i][j];
 
-                if (total > globalMaxTime) globalMaxTime = total;
-
                 var leftMs = histData.Bins[i] / 1000.0;
                 var rightMs = (histData.Bins[i] + step) / 1000.0;
+                if (Math.Abs((leftMs + rightMs) * 0.5) <= VelocityLimitMs && total > globalMaxTime)
+                    globalMaxTime = total;
 
                 if (!firstBinAdded)
                 {
