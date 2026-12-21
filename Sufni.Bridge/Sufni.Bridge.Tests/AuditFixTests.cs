@@ -214,7 +214,7 @@ public class AuditFixTests
     }
 
     [Fact]
-    public void BalanceMsd_SingleExtremeOutlierStroke_DoesNotCollapseMsdOrTiltTrendLine()
+    public void BalanceMsd_SingleExtremeOutlierStroke_DoesNotTiltTrendLine()
     {
         // 30 normal strokes where Front is consistently +400 mm/s faster than Rear (1200 vs 800
         // at 50% travel, linear with travel), plus ONE extreme 14,000 mm/s outlier at 90% travel.
@@ -267,10 +267,10 @@ public class AuditFixTests
         var bal = data.CalculateBalance(BalanceType.Compression);
         var msdPct = TelemetryData.CalculateBalanceMsdPercent(bal);
 
-        // True difference is +300 mm/s on ~1600 mm/s P95 scale → ~+18.5 %.
-        // Previously raw-max normalization collapsed this to ~+2.1% (Green!) and OLS tilted strongly.
+        // The Huber fit keeps the raw MSD near the true +300 mm/s despite the outlier (OLS tilted
+        // strongly). The percentage uses the peak-velocity scale the target bands are calibrated on.
         Assert.InRange(bal.MeanSignedDeviation, 250.0, 380.0);
-        Assert.InRange(msdPct, 14.0, 25.0);
+        Assert.Equal(bal.MeanSignedDeviation / 14000.0 * 100.0, msdPct, 9);
     }
 
     [Fact]

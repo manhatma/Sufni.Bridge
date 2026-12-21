@@ -2481,31 +2481,25 @@ public class TelemetryData
 
     /// <summary>
     /// Normalizes <see cref="BalanceData.MeanSignedDeviation"/> as a percentage of the larger
-    /// side's 95th-percentile stroke velocity magnitude instead of the single-stroke absolute
-    /// maximum, preventing one extreme rock hit or glitch from collapsing the reported MSD.
+    /// side's absolute peak stroke velocity. The MSD target bands (Compression ±5/±15 %,
+    /// Rebound −10..0 %) are calibrated on this scale; a P95 scale was tried and reverted
+    /// because it inflated the values 1.6–2.8× on real sessions without recalibrated bands.
+    /// Outlier robustness of the MSD itself comes from the Huber fit in FitPolynomial.
     /// </summary>
     public static double CalculateBalanceMsdPercent(BalanceData balance)
     {
-        static double P95Abs(IReadOnlyList<double> velocities)
+        static double MaxAbs(IReadOnlyList<double> velocities)
         {
-            if (velocities.Count == 0) return 0.0;
-            var abs = new double[velocities.Count];
-            var n = 0;
+            double max = 0.0;
             for (var i = 0; i < velocities.Count; i++)
             {
                 var v = Math.Abs(velocities[i]);
-                if (double.IsFinite(v)) abs[n++] = v;
+                if (double.IsFinite(v) && v > max) max = v;
             }
-            if (n == 0) return 0.0;
-            Array.Sort(abs, 0, n);
-            if (n == 1) return abs[0];
-            var rank = 0.95 * (n - 1);
-            var lo = (int)Math.Floor(rank);
-            var hi = Math.Min(n - 1, lo + 1);
-            return abs[lo] + (abs[hi] - abs[lo]) * (rank - lo);
+            return max;
         }
 
-        var scale = Math.Max(P95Abs(balance.FrontVelocity), P95Abs(balance.RearVelocity));
+        var scale = Math.Max(MaxAbs(balance.FrontVelocity), MaxAbs(balance.RearVelocity));
         return scale > 1e-6 ? balance.MeanSignedDeviation / scale * 100.0 : 0.0;
     }
 
@@ -4099,8 +4093,8 @@ public class TelemetryData
             if (fr + rr > 1e-6)
                 rebRatio = (fr - rr) / (fr + rr);
 
-            // Normalize MSD by the robust 95th-percentile stroke velocity scale (matches
-            // BalancePlot's on-plot label, immune to single-stroke rock-strike outliers).
+            // Normalize MSD by the larger front/rear peak stroke velocity (matches BalancePlot's
+            // on-plot label; the target bands are calibrated on this scale).
             try
             {
                 var b = CalculateBalance(BalanceType.Compression);
