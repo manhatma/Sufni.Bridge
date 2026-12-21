@@ -1759,8 +1759,10 @@ public class TelemetryData
             return null;
 
         // Pass 2: retain a deterministic stride sample outside the velocity dead band.
+        // Ceiling division keeps stride samples spanning the entire session instead of
+        // filling the 50k buffer on the first half of 60–115 s runs and dropping the tail.
         const int maxFitSampleCount = 50_000;
-        var stride = Math.Max(1L, n / maxFitSampleCount);
+        var stride = Math.Max(1L, (n + maxFitSampleCount - 1) / maxFitSampleCount);
         var sampledDeviations = new double[maxFitSampleCount];
         var sampledDeviationCount = 0;
         var truncationThreshold = type == SuspensionType.Front
