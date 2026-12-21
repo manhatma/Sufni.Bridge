@@ -80,9 +80,9 @@ public class CumulativeTravelPlot(Plot plot) : TelemetryPlot(plot)
 
         // Legend (upper-left — the cumulative curves start near 0 there and only approach
         // their maximum towards the right edge, so the corner stays clear of data).
+        // Anchor all rows at one data Y with fixed pixel line spacing so rows never double-space.
         var legendX = maxDuration * 0.02;
         var legendYTop = maxY * 1.05 * 0.95;
-        var legendStep = maxY * 1.05 * 0.08;
 
         var frontLegendText = string.Create(CultureInfo.InvariantCulture, $"Front  {frontM[^1]:0} m");
         var frontLegend = Plot.Add.Text(frontLegendText, legendX, legendYTop);
@@ -92,18 +92,18 @@ public class CumulativeTravelPlot(Plot plot) : TelemetryPlot(plot)
         frontLegend.LabelOffsetX = 4;
 
         var rearLegendText = string.Create(CultureInfo.InvariantCulture, $"Rear  {rearM[^1]:0} m");
-        var rearLegend = Plot.Add.Text(rearLegendText, legendX, legendYTop - legendStep);
+        var rearLegend = Plot.Add.Text(rearLegendText, legendX, legendYTop);
         rearLegend.LabelFontColor = RearColor;
         rearLegend.LabelFontSize = 12;
         rearLegend.LabelAlignment = Alignment.UpperLeft;
         rearLegend.LabelOffsetX = 4;
-        rearLegend.LabelOffsetY = 8;
+        rearLegend.LabelOffsetY = 16;
 
-        var shareLegend = Plot.Add.Text("Front share", legendX, legendYTop - legendStep * 2);
+        var shareLegend = Plot.Add.Text("Front share", legendX, legendYTop);
         shareLegend.LabelFontColor = ShareColor;
         shareLegend.LabelFontSize = 12;
         shareLegend.LabelAlignment = Alignment.UpperLeft;
         shareLegend.LabelOffsetX = 4;
-        shareLegend.LabelOffsetY = 16;
+        shareLegend.LabelOffsetY = 32;
     }
 }

@@ -87,10 +87,9 @@ public class CombinedBalancePlot(Plot plot) : TelemetryPlot(plot)
             rearRebTrend.LineStyle.Width = 2;
         }
 
-        // Legend (upper-left, with larger vertical spacing)
+        // Legend (upper-left — anchor both rows at one data Y with fixed pixel line spacing)
         var legendX = 2.0;
         var legendYTop = roundedMaxComp * 0.95;
-        var legendStep = roundedMaxComp * 0.08;
 
         var frontLegend = Plot.Add.Text("Front", legendX, legendYTop);
         frontLegend.LabelFontColor = FrontColor;
@@ -98,11 +97,11 @@ public class CombinedBalancePlot(Plot plot) : TelemetryPlot(plot)
         frontLegend.LabelAlignment = Alignment.UpperLeft;
         frontLegend.LabelOffsetX = 4;
 
-        var rearLegend = Plot.Add.Text("Rear", legendX, legendYTop - legendStep);
+        var rearLegend = Plot.Add.Text("Rear", legendX, legendYTop);
         rearLegend.LabelFontColor = RearColor;
         rearLegend.LabelFontSize = 12;
         rearLegend.LabelAlignment = Alignment.UpperLeft;
         rearLegend.LabelOffsetX = 4;
-        rearLegend.LabelOffsetY = 8;
+        rearLegend.LabelOffsetY = 16;
     }
 }
