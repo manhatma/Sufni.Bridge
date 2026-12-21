@@ -212,4 +212,76 @@ public class AuditFixTests
         Assert.NotNull(metrics.DamperSagPct);
         Assert.InRange(metrics.DamperSagPct!.Value, 24.0 / 65.0 * 100.0 - 1.0, 25.5 / 65.0 * 100.0 + 1.0);
     }
+
+    [Fact]
+    public void BalanceMsd_SingleExtremeOutlierStroke_DoesNotCollapseMsdOrTiltTrendLine()
+    {
+        // 30 normal strokes where Front is consistently +400 mm/s faster than Rear (1200 vs 800
+        // at 50% travel, linear with travel), plus ONE extreme 14,000 mm/s outlier at 90% travel.
+        const int nStrokes = 30;
+        var frontStrokes = new Stroke[nStrokes];
+        var rearStrokes = new Stroke[nStrokes];
+        var fTravel = new double[nStrokes * 2];
+        var rTravel = new double[nStrokes * 2];
+        var fVel = new double[nStrokes * 2];
+        var rVel = new double[nStrokes * 2];
+
+        for (var k = 0; k < nStrokes; k++)
+        {
+            var tPct = 15.0 + k * 2.5; // 15% .. 87.5%
+            var tMm = tPct / 100.0 * 160.0;
+            var fv = 600.0 + 12.0 * tPct;
+            var rv = 300.0 + 12.0 * tPct; // constant +300 mm/s front excess
+            if (k == nStrokes - 1) fv = 14000.0; // extreme single rock-strike outlier
+
+            fTravel[2 * k] = tMm * 0.5;
+            fTravel[2 * k + 1] = tMm;
+            rTravel[2 * k] = tMm * 0.5;
+            rTravel[2 * k + 1] = tMm;
+            fVel[2 * k] = fv;
+            fVel[2 * k + 1] = fv;
+            rVel[2 * k] = rv;
+            rVel[2 * k + 1] = rv;
+
+            frontStrokes[k] = new Stroke(2 * k, 2 * k + 1, 0.01, fTravel, fVel, 160.0);
+            rearStrokes[k] = new Stroke(2 * k, 2 * k + 1, 0.01, rTravel, rVel, 160.0);
+        }
+
+        var linkage = CreateLinearLinkage(maxFrontStroke: 160.0, headAngle: 90.0, maxRearStroke: 64.0, leverage: 2.5);
+        var data = new TelemetryData
+        {
+            SampleRate = 200,
+            Linkage = linkage,
+            Front = new Suspension
+            {
+                Present = true, Travel = fTravel, Velocity = fVel,
+                Strokes = new Strokes { Compressions = frontStrokes, Rebounds = [], Idlings = [] }
+            },
+            Rear = new Suspension
+            {
+                Present = true, Travel = rTravel, Velocity = rVel,
+                Strokes = new Strokes { Compressions = rearStrokes, Rebounds = [], Idlings = [] }
+            }
+        };
+
+        var bal = data.CalculateBalance(BalanceType.Compression);
+        var msdPct = TelemetryData.CalculateBalanceMsdPercent(bal);
+
+        // True difference is +300 mm/s on ~1600 mm/s P95 scale → ~+18.5 %.
+        // Previously raw-max normalization collapsed this to ~+2.1% (Green!) and OLS tilted strongly.
+        Assert.InRange(bal.MeanSignedDeviation, 250.0, 380.0);
+        Assert.InRange(msdPct, 14.0, 25.0);
+    }
+
+    [Fact]
+    public void ReboundMsdTarget_FlagsRearFasterKickingAsCritical()
+    {
+        var def = BalanceTargetDefaults.All["RebMsd"];
+        // Front faster than rear (-5 %) → Good
+        Assert.Equal(BalanceStatus.Good, BalanceTargetDefaults.Classify(def, -10, 0, -5.0));
+        // Slight positive noise (+1.5 %) → Acceptable
+        Assert.Equal(BalanceStatus.Acceptable, BalanceTargetDefaults.Classify(def, -10, 0, 1.5));
+        // Rear clearly faster than front (+5 %, kicking!) → Critical (previously Acceptable up to +15 %!)
+        Assert.Equal(BalanceStatus.Critical, BalanceTargetDefaults.Classify(def, -10, 0, 5.0));
+    }
 }

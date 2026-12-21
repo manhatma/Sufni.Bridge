@@ -71,7 +71,10 @@ public static class BalanceTargetDefaults
                 (cut, _) => $"> {I(cut)} %"),
             new BalanceMetricDef("RearP95", MetricShape.CutoffUpper, 55, null, 5, 0, "{0:0.0} %",
                 (cut, _) => $"> {I(cut)} %"),
-            new BalanceMetricDef("RebMsd", MetricShape.SignedBand, -10, 0, 5, 15, "{0:+0.00;-0.00;0.00} %",
+            // Negative ReboundMsd = front rebounds faster than rear (desired); positive = rear
+            // rebounds faster (kicking). Keep the positive yellow allowance tight (+3 pp) so
+            // genuine rear-faster kicking is flagged Critical, consistent with RebVelRatio.
+            new BalanceMetricDef("RebMsd", MetricShape.SignedBand, -10, 0, 5, 3, "{0:+0.00;-0.00;0.00} %",
                 (lo, hi) => $"{I(lo)}..{I(hi!.Value)} %"),
             new BalanceMetricDef("PitchStability", MetricShape.CutoffLower, 1.0, null, 1.0, 0, "{0:0.00}°",
                 (cut, _) => $"≤ {cut.ToString("0.0", CultureInfo.InvariantCulture)}°"),
@@ -120,8 +123,7 @@ public static class BalanceTargetDefaults
             {
                 var hi = greenMax!.Value;
                 if (value >= greenMin && value <= hi) return BalanceStatus.Good;
-                // Exclusive outer edge: a value exactly at the offset bound is Critical
-                // (reproduces SetMsdRebound's |v| ≥ 15 ⇒ Critical).
+                // Exclusive outer edge: a value at or beyond the yellow offset bound is Critical.
                 if (value > greenMin - def.YellowLowOffset && value < hi + def.YellowHighOffset)
                     return BalanceStatus.Acceptable;
                 return BalanceStatus.Critical;

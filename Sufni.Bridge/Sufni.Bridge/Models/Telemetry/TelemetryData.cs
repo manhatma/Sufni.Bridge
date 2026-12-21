@@ -2402,8 +2402,104 @@ public class TelemetryData
             return _ => mean;
         }
 
-        var coefficients = Fit.Polynomial(x, y, 1);
-        return t => coefficients[1] * t + coefficients[0];
+        static (double a, double b, bool ok) SolveWeightedLinear(double[] xs, double[] ys, double[] w)
+        {
+            double sw = 0, swx = 0, swy = 0, swxx = 0, swxy = 0;
+            for (var i = 0; i < xs.Length; i++)
+            {
+                var wi = w[i];
+                var xi = xs[i];
+                var yi = ys[i];
+                sw += wi;
+                swx += wi * xi;
+                swy += wi * yi;
+                swxx += wi * xi * xi;
+                swxy += wi * xi * yi;
+            }
+
+            var det = sw * swxx - swx * swx;
+            if (!(sw > 0) || Math.Abs(det) <= 1e-12) return (0, 0, false);
+            var slope = (sw * swxy - swx * swy) / det;
+            var intercept = (swy - slope * swx) / sw;
+            return (intercept, slope, double.IsFinite(intercept) && double.IsFinite(slope));
+        }
+
+        var weights = new double[x.Length];
+        Array.Fill(weights, 1.0);
+        var (a, b, ok) = SolveWeightedLinear(x, y, weights);
+        if (!ok)
+        {
+            var coefficients = Fit.Polynomial(x, y, 1);
+            return t => coefficients[1] * t + coefficients[0];
+        }
+
+        // Huber IRLS linear fit: retains ~95% efficiency under normal scatter while resisting
+        // leverage from isolated extreme rock-strike or contact-loss strokes at deep travel.
+        if (x.Length >= 4)
+        {
+            var absRes = new double[x.Length];
+            var sorted = new double[x.Length];
+            for (var iter = 0; iter < 8; iter++)
+            {
+                for (var i = 0; i < x.Length; i++)
+                {
+                    var r = Math.Abs(y[i] - (b * x[i] + a));
+                    absRes[i] = r;
+                    sorted[i] = r;
+                }
+
+                Array.Sort(sorted);
+                var mid = sorted.Length / 2;
+                var mad = (sorted.Length & 1) == 1
+                    ? sorted[mid]
+                    : 0.5 * (sorted[mid - 1] + sorted[mid]);
+                var sigma = 1.4826 * mad;
+                if (!(sigma > 1e-6)) break;
+
+                var delta = 1.345 * sigma;
+                for (var i = 0; i < x.Length; i++)
+                    weights[i] = absRes[i] <= delta ? 1.0 : delta / absRes[i];
+
+                var (na, nb, nextOk) = SolveWeightedLinear(x, y, weights);
+                if (!nextOk) break;
+                var converged = Math.Abs(na - a) < 1e-6 && Math.Abs(nb - b) < 1e-6;
+                a = na;
+                b = nb;
+                if (converged) break;
+            }
+        }
+
+        return t => b * t + a;
+    }
+
+    /// <summary>
+    /// Normalizes <see cref="BalanceData.MeanSignedDeviation"/> as a percentage of the larger
+    /// side's 95th-percentile stroke velocity magnitude instead of the single-stroke absolute
+    /// maximum, preventing one extreme rock hit or glitch from collapsing the reported MSD.
+    /// </summary>
+    public static double CalculateBalanceMsdPercent(BalanceData balance)
+    {
+        static double P95Abs(IReadOnlyList<double> velocities)
+        {
+            if (velocities.Count == 0) return 0.0;
+            var abs = new double[velocities.Count];
+            var n = 0;
+            for (var i = 0; i < velocities.Count; i++)
+            {
+                var v = Math.Abs(velocities[i]);
+                if (double.IsFinite(v)) abs[n++] = v;
+            }
+            if (n == 0) return 0.0;
+            Array.Sort(abs, 0, n);
+            if (n == 1) return abs[0];
+            var rank = 0.95 * (n - 1);
+            var lo = (int)Math.Floor(rank);
+            var hi = Math.Min(n - 1, lo + 1);
+            return abs[lo] + (abs[hi] - abs[lo]) * (rank - lo);
+        }
+
+        var scale = Math.Max(P95Abs(balance.FrontVelocity), P95Abs(balance.RearVelocity));
+        return scale > 1e-6 ? balance.MeanSignedDeviation / scale * 100.0 : 0.0;
     }
 
     private (double[], double[]) TravelVelocity(SuspensionType suspensionType, BalanceType balanceType)
@@ -3972,24 +4068,20 @@ public class TelemetryData
             if (fr + rr > 1e-6)
                 rebRatio = (fr - rr) / (fr + rr);
 
-            // Normalize MSD by the larger of front/rear peak velocity (matches BalancePlot's
-            // on-plot label, which is in % of full-scale velocity, not raw mm/s).
+            // Normalize MSD by the robust 95th-percentile stroke velocity scale (matches
+            // BalancePlot's on-plot label, immune to single-stroke rock-strike outliers).
             try
             {
                 var b = CalculateBalance(BalanceType.Compression);
-                var mv = Math.Max(
-                    b.FrontVelocity.Select(Math.Abs).DefaultIfEmpty(0).Max(),
-                    b.RearVelocity.Select(Math.Abs).DefaultIfEmpty(0).Max());
-                if (mv > 1e-6) compMsd = b.MeanSignedDeviation / mv * 100.0;
+                if (b.FrontVelocity.Count > 0 && b.RearVelocity.Count > 0)
+                    compMsd = CalculateBalanceMsdPercent(b);
             }
             catch { /* not enough strokes for polynomial fit */ }
             try
             {
                 var b = CalculateBalance(BalanceType.Rebound);
-                var mv = Math.Max(
-                    b.FrontVelocity.Select(Math.Abs).DefaultIfEmpty(0).Max(),
-                    b.RearVelocity.Select(Math.Abs).DefaultIfEmpty(0).Max());
-                if (mv > 1e-6) rebMsd = b.MeanSignedDeviation / mv * 100.0;
+                if (b.FrontVelocity.Count > 0 && b.RearVelocity.Count > 0)
+                    rebMsd = CalculateBalanceMsdPercent(b);
             }
             catch { /* not enough strokes for polynomial fit */ }
         }

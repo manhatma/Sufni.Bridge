@@ -8,13 +8,9 @@ namespace Sufni.Bridge.Plots;
 
 public class BalancePlot(Plot plot, BalanceType type) : TelemetryPlot(plot)
 {
-    private void AddStatistics(BalanceData balance, int roundedMaxVelocity)
+    private void AddStatistics(BalanceData balance)
     {
-        var maxVelocity = Math.Max(
-            balance.FrontVelocity.Select(Math.Abs).DefaultIfEmpty(0).Max(),
-            balance.RearVelocity.Select(Math.Abs).DefaultIfEmpty(0).Max());
-
-        var msd = maxVelocity > 1e-6 ? balance.MeanSignedDeviation / maxVelocity * 100.0 : 0.0;
+        var msd = TelemetryData.CalculateBalanceMsdPercent(balance);
         var msdString = $"MSD: {msd:0.00} %";
 
         AddLabel(msdString, 100, 0, -10, -5, Alignment.LowerRight);
@@ -84,7 +80,7 @@ public class BalancePlot(Plot plot, BalanceType type) : TelemetryPlot(plot)
             rearTrend.LineStyle.Width = 2;
         }
 
-        AddStatistics(balance, roundedMaxVelocity);
+        AddStatistics(balance);
 
         // Legend labels
         var legendY1 = type == BalanceType.Compression
