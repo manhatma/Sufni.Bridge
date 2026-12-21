@@ -227,12 +227,12 @@ internal static class SessionSummaryBuilder
         var rearTravel = telemetryData.Rear.Travel;
         var rearVelocity = telemetryData.Rear.Velocity;
 
-        // Reuse stored ShockTravel directly when present; fall back to Newton-Raphson inversion
-        // only for legacy PSST blobs that predate ShockTravel storage.
+        // Reuse spike-repaired, stroke-clamped ShockTravel when present; fall back to
+        // Newton-Raphson inversion only for legacy PSST blobs that predate ShockTravel storage.
         double[] shockTravel;
-        if (telemetryData.Rear.ShockTravel is { Length: > 0 } stored && stored.Length == rearTravel.Length)
+        if (telemetryData.GetSanitizedRearShockTravel() is { Length: > 0 } sanitized && sanitized.Length == rearTravel.Length)
         {
-            shockTravel = stored;
+            shockTravel = sanitized;
         }
         else
         {

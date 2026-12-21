@@ -453,6 +453,57 @@ public class TelemetryData
             Parameters.SpikeRepairThresholdLsb * Parameters.ForkTravelPerLsbOrFallback(travelPerLsb));
 
     /// <summary>
+    /// Spike-repaired, stroke-clamped rear shock travel for damper-domain analysis (summary stats,
+    /// damper SAG, damper phase-portrait, and damper velocity histogram). The persisted
+    /// <see cref="Suspension.ShockTravel"/> remains raw so <see cref="CalculateSignalIntegrity"/>
+    /// continues to detect genuine ADC contact-loss faults.
+    /// </summary>
+    internal double[]? GetSanitizedRearShockTravel() =>
+        Memo("sanitizedRearShockTravel", () =>
+        {
+            if (Rear.ShockTravel is not { Length: > 0 } stored)
+                return null;
+
+            var maxStroke = Linkage?.MaxRearStroke ?? 0;
+            var poly = Linkage?.Polynomial;
+            var wheelTravel = Rear.Travel;
+            var hasWheelRef = poly is not null && wheelTravel is not null
+                && wheelTravel.Length == stored.Length && Linkage is { MaxRearTravel: > 0 };
+
+            var repaired = RepairedShockTravel(stored, Rear.TravelPerLsb);
+            var sanitized = new double[stored.Length];
+            for (var i = 0; i < stored.Length; i++)
+            {
+                var raw = stored[i];
+                var rep = repaired[i];
+                double val;
+
+                if (!double.IsFinite(raw))
+                {
+                    val = double.IsFinite(rep) ? rep
+                        : (hasWheelRef ? Linkage!.WheelToDamperTravel(wheelTravel![i]) : 0.0);
+                }
+                else if (rep != raw)
+                {
+                    var outOfBounds = raw < 0.0 || (maxStroke > 0 && raw > maxStroke);
+                    var matchesWheelBetter = !hasWheelRef ||
+                        Math.Abs(Math.Clamp(poly!.Evaluate(rep), 0.0, Linkage!.MaxRearTravel) - wheelTravel![i])
+                        + 1e-3 < Math.Abs(Math.Clamp(poly.Evaluate(raw), 0.0, Linkage.MaxRearTravel) - wheelTravel[i]);
+                    val = (outOfBounds || matchesWheelBetter) ? rep : raw;
+                }
+                else
+                {
+                    val = raw;
+                }
+
+                if (!double.IsFinite(val)) val = 0.0;
+                sanitized[i] = maxStroke > 0 ? Math.Clamp(val, 0.0, maxStroke) : Math.Max(0.0, val);
+            }
+
+            return sanitized;
+        });
+
+    /// <summary>
     /// Front wheel travel for differentiation: spike-repaired fork stroke times the head-angle
     /// factor, NOT clamped to [0, MaxFrontTravel] (see <see cref="SmoothedRearWheelTravel"/>).
     /// Falls back to the stored (clamped) wheel travel when no matching fork stroke exists.
@@ -2169,9 +2220,10 @@ public class TelemetryData
 
     public PositionVelocityData CalculateDamperPositionVelocityData()
     {
+        var sanitizedShock = GetSanitizedRearShockTravel();
         var arrayLen = Math.Min(Rear.Travel.Length, Rear.Velocity.Length);
-        if (Rear.ShockTravel is not null)
-            arrayLen = Math.Min(arrayLen, Rear.ShockTravel.Length);
+        if (sanitizedShock is not null)
+            arrayLen = Math.Min(arrayLen, sanitizedShock.Length);
         var travel = new List<double>();
         var velocity = new List<double>();
 
@@ -2195,7 +2247,7 @@ public class TelemetryData
             }
             for (var i = s.Start; i <= s.End; i++)
             {
-                var shockPos = Rear.ShockTravel?[i] ?? Linkage.WheelToDamperTravel(Rear.Travel[i]);
+                var shockPos = sanitizedShock?[i] ?? Linkage.WheelToDamperTravel(Rear.Travel[i]);
                 var leverage = dPolynomial.Evaluate(shockPos);
                 travel.Add(shockPos);
                 velocity.Add(leverage > 0 ? Rear.Velocity[i] / leverage : 0);
@@ -2214,9 +2266,10 @@ public class TelemetryData
     /// </summary>
     private (double[] ShockPos, double[] ShockVel) DamperShockSamples()
     {
+        var sanitizedShock = GetSanitizedRearShockTravel();
         var arrayLen = Math.Min(Rear.Travel.Length, Rear.Velocity.Length);
-        if (Rear.ShockTravel is not null)
-            arrayLen = Math.Min(arrayLen, Rear.ShockTravel.Length);
+        if (sanitizedShock is not null)
+            arrayLen = Math.Min(arrayLen, sanitizedShock.Length);
 
         // Local leverage = dWheel/dShock — converts stored wheel velocity into shaft velocity.
         var dPolynomial = Linkage.Polynomial.Differentiate();
@@ -2228,7 +2281,7 @@ public class TelemetryData
             if (s.End < s.Start || s.Start < 0 || s.End >= arrayLen) continue;
             for (var i = s.Start; i <= s.End; i++)
             {
-                var pos = Rear.ShockTravel?[i] ?? Linkage.WheelToDamperTravel(Rear.Travel[i]);
+                var pos = sanitizedShock?[i] ?? Linkage.WheelToDamperTravel(Rear.Travel[i]);
                 var leverage = dPolynomial.Evaluate(pos);
                 shockPos.Add(pos);
                 shockVel.Add(leverage > 0 ? Rear.Velocity[i] / leverage : 0);
@@ -3872,17 +3925,18 @@ public class TelemetryData
         // rider compare shock-side sag (what spring/pressure setup targets) with wheel-side sag.
         double? damperSag = null;
         var maxRStroke = Linkage?.MaxRearStroke ?? 0;
-        if (Rear.Present && Rear.ShockTravel is { Length: > 0 } && maxRStroke > 0)
+        var sanitizedRearShock = Rear.Present ? GetSanitizedRearShockTravel() : null;
+        if (Rear.Present && sanitizedRearShock is { Length: > 0 } && maxRStroke > 0)
         {
             double shockSum = 0;
             var shockN = 0;
             foreach (var stroke in Rear.Strokes.Compressions.Concat(Rear.Strokes.Rebounds).Concat(Rear.Strokes.Idlings))
             {
-                if (stroke.End < stroke.Start || stroke.Start < 0 || stroke.End >= Rear.ShockTravel.Length)
+                if (stroke.End < stroke.Start || stroke.Start < 0 || stroke.End >= sanitizedRearShock.Length)
                     continue;
                 for (var i = stroke.Start; i <= stroke.End; i++)
                 {
-                    shockSum += Rear.ShockTravel[i];
+                    shockSum += sanitizedRearShock[i];
                     shockN++;
                 }
             }

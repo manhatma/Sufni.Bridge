@@ -160,4 +160,56 @@ public class AuditFixTests
         Assert.Equal(-1000.0, rearPlot.Axes.Left.Min, 6);
         Assert.Equal(500.0, rearPlot.Axes.Left.Max, 6);
     }
+
+    [Fact]
+    public void SanitizedRearShockTravel_RepairsSpikesAndClampsBounds_WithoutMutatingRawShockTravel()
+    {
+        // Progressive cubic linkage whose derivative bends far outside [0, 65] mm.
+        var csv = new StringBuilder();
+        for (var w = 0.0; w <= 160.0; w += 10.0)
+            csv.AppendLine(string.Create(CultureInfo.InvariantCulture, $"{w:F1},{3.0 - 0.005 * w:F3}"));
+        var linkage = new Linkage(Guid.NewGuid(), "Prog", 64.0, 170.0, 65.0, 1260.0, csv.ToString());
+
+        const int n = 20;
+        var cleanShock = new double[n];
+        for (var i = 0; i < n; i++) cleanShock[i] = 20.0 + 0.5 * i; // 20.0 .. 29.5 mm
+        var rawShock = (double[])cleanShock.Clone();
+        rawShock[5] = 150.0;  // isolated huge ADC spike (out of bounds)
+        rawShock[10] = -10.0; // negative top-out glitch
+        rawShock[15] = 55.0;  // isolated in-range spike (neighbors 27.0 and 28.0)
+
+        var rearTravel = cleanShock.Select(s => Math.Clamp(linkage.Polynomial.Evaluate(s), 0, linkage.MaxRearTravel)).ToArray();
+        var rearVel = Enumerable.Repeat(250.0, n).ToArray();
+        var stroke = new Stroke(0, n - 1, n / 860.0, rearTravel, rearVel, linkage.MaxRearTravel);
+
+        var data = new TelemetryData
+        {
+            SampleRate = 860,
+            Linkage = linkage,
+            Front = new Suspension { Present = false, Strokes = new Strokes() },
+            Rear = new Suspension
+            {
+                Present = true,
+                Travel = rearTravel,
+                ShockTravel = rawShock,
+                Velocity = rearVel,
+                TravelPerLsb = 0.00284,
+                Strokes = new Strokes { Compressions = [stroke], Rebounds = [], Idlings = [] }
+            }
+        };
+
+        var shockStats = SessionSummaryBuilder.BuildShockStats(data)!;
+        var pv = data.CalculateDamperPositionVelocityData();
+        var metrics = data.CalculateBalanceMetrics();
+
+        // Raw ShockTravel stays untouched for SignalIntegrity diagnostics.
+        Assert.Equal(150.0, data.Rear.ShockTravel[5]);
+        Assert.Equal(-10.0, data.Rear.ShockTravel[10]);
+
+        // Sanitized consumers never exceed [0, MaxRearStroke] or report the 150 / 55 mm spikes.
+        Assert.InRange(shockStats.MaxTravel, 29.0, 30.0);
+        Assert.All(pv.Travel, pos => Assert.InRange(pos, 19.5, 30.0));
+        Assert.NotNull(metrics.DamperSagPct);
+        Assert.InRange(metrics.DamperSagPct!.Value, 24.0 / 65.0 * 100.0 - 1.0, 25.5 / 65.0 * 100.0 + 1.0);
+    }
 }
