@@ -57,7 +57,7 @@ public partial class BalanceMetricsViewModel : ObservableObject
 {
     public BalanceMetricRow FrontSag      { get; } = new() { Label = "Front Wheel SAG (dyn.)", Target = "23–28 %", Key = "FrontSag", IsEditable = true, HasRange = true };
     public BalanceMetricRow RearSag       { get; } = new() { Label = "Rear Wheel SAG (dyn.)",  Target = "28–33 %", Key = "RearSag",  IsEditable = true, HasRange = true };
-    public BalanceMetricRow SagDiff       { get; } = new() { Label = "Sag-Diff |F−R|",   Target = "≤ 5 pp",  Key = "SagDiff",  IsEditable = true };
+    public BalanceMetricRow SagDiff       { get; } = new() { Label = "Sag-Diff |F−R|",   Target = "≤ 10 pp", Key = "SagDiff",  IsEditable = true };
     public BalanceMetricRow DamperSag     { get; } = new() { Label = "Damper SAG (dyn.)", Target = "25–30 %", Key = "DamperSag", IsEditable = true, HasRange = true };
     public BalanceMetricRow FrontP95      { get; } = new() { Label = "Front 95th",       Target = "> 55 %",  Key = "FrontP95", IsEditable = true };
     public BalanceMetricRow RearP95       { get; } = new() { Label = "Rear 95th",        Target = "> 55 %",  Key = "RearP95",  IsEditable = true };
